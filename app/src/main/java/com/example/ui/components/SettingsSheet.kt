@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.AiProviderConfigState
 import com.example.data.ai.AiUsageSnapshot
 import com.example.data.settings.ReaderAndAudioSettings
 import com.example.domain.model.AmbientSoundscape
@@ -47,6 +48,7 @@ fun SettingsSheet(
     isTestModeEnabled: Boolean,
     readerAndAudioSettings: ReaderAndAudioSettings = ReaderAndAudioSettings(),
     aiUsage: AiUsageSnapshot,
+    aiProviderConfig: AiProviderConfigState = AiProviderConfigState(),
     onToggleTestMode: (Boolean) -> Unit,
     onSetAutoRead: (Boolean) -> Unit = {},
     onSetSpeechRate: (Float) -> Unit = {},
@@ -151,15 +153,22 @@ fun SettingsSheet(
                 onSetAmbientVolume = onSetAmbientVolume
             )
 
-            // AI Usage & Quota Entry inside Settings
+            // AI Provider, Model & Quota Entry inside Settings
+            val isProviderReady = aiProviderConfig.isProviderReady()
+            val aiBorderColor = when {
+                aiUsage.quotaErrorsToday > 0 -> VitalityCrimson.copy(alpha = 0.55f)
+                !isProviderReady -> CriticalGold.copy(alpha = 0.65f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            }
+            val aiIconTint = when {
+                aiUsage.quotaErrorsToday > 0 -> VitalityCrimson
+                !isProviderReady -> CriticalGold
+                else -> MaterialTheme.colorScheme.primary
+            }
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = SlateElevated,
-                border = BorderStroke(
-                    1.dp,
-                    if (aiUsage.quotaErrorsToday > 0) VitalityCrimson.copy(alpha = 0.55f)
-                    else MaterialTheme.colorScheme.outlineVariant
-                ),
+                border = BorderStroke(1.dp, aiBorderColor),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
@@ -176,23 +185,30 @@ fun SettingsSheet(
                     Icon(
                         imageVector = Icons.Rounded.DataUsage,
                         contentDescription = null,
-                        tint = if (aiUsage.quotaErrorsToday > 0) VitalityCrimson else MaterialTheme.colorScheme.primary,
+                        tint = aiIconTint,
                         modifier = Modifier.size(22.dp)
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "AI Kullanım & Kota",
+                            text = "AI Sağlayıcı, Model & Kota",
                             style = MaterialTheme.typography.titleSmall
                         )
-                        val quotaSummary = if (aiUsage.quotaErrorsToday > 0) {
-                            "Bugün ${aiUsage.requestsToday} istek • ${aiUsage.quotaErrorsToday} kota uyarısı"
-                        } else {
-                            "Bugün ${aiUsage.requestsToday} istek • Bu ay ${aiUsage.requestsThisMonth}"
+                        val providerLine = aiProviderConfig.activeStatusSummary()
+                        val quotaSummary = when {
+                            aiUsage.quotaErrorsToday > 0 ->
+                                "$providerLine • ${aiUsage.quotaErrorsToday} kota uyarısı"
+                            aiUsage.requestsToday > 0 ->
+                                "$providerLine • Bugün ${aiUsage.requestsToday} istek"
+                            else -> providerLine
                         }
                         Text(
                             text = quotaSummary,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (aiUsage.quotaErrorsToday > 0) VitalityCrimson else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                aiUsage.quotaErrorsToday > 0 -> VitalityCrimson
+                                !isProviderReady -> CriticalGold
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
                     Icon(

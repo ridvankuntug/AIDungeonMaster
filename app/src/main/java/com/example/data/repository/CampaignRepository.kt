@@ -217,7 +217,9 @@ class CampaignRepository(
         content: String,
         sceneTitle: String? = null,
         rollSummary: String? = null,
-        deltaBadges: List<String> = emptyList()
+        deltaBadges: List<String> = emptyList(),
+        aiProviderLabel: String? = null,
+        aiModelUsed: String? = null
     ): Long {
         val nextSeq = storyDao.getMaxSequenceIndex(campaignId) + 1
         val id = storyDao.insertEntry(
@@ -228,7 +230,9 @@ class CampaignRepository(
                 content = content,
                 sceneTitle = sceneTitle,
                 rollSummary = rollSummary,
-                deltaBadgesJson = JsonListCodec.encodeStrings(deltaBadges)
+                deltaBadgesJson = JsonListCodec.encodeStrings(deltaBadges),
+                aiProviderLabel = aiProviderLabel,
+                aiModelUsed = aiModelUsed
             )
         )
         campaignDao.getCampaignById(campaignId)?.let { existing ->
@@ -296,7 +300,9 @@ class CampaignRepository(
             role = StoryRole.GM,
             content = response.narrative.trim(),
             sceneTitle = response.sceneTitle.ifBlank { null },
-            deltaBadges = badges
+            deltaBadges = badges,
+            aiProviderLabel = response.aiProviderLabel,
+            aiModelUsed = response.aiModelUsed
         )
         return badges
     }

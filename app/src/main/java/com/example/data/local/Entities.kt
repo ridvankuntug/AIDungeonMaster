@@ -111,6 +111,8 @@ data class StoryEntryEntity(
     val sceneTitle: String?,
     val rollSummary: String?,
     val deltaBadgesJson: String,
+    val aiProviderLabel: String? = null,
+    val aiModelUsed: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 

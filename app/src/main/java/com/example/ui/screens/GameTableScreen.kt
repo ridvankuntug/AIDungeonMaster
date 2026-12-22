@@ -45,8 +45,10 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Casino
+import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
@@ -139,7 +141,8 @@ import java.util.Locale
 fun GameTableScreen(
     viewModel: GameSessionViewModel,
     onBackHome: () -> Unit,
-    onOpenBranchedCampaign: (Long) -> Unit = {}
+    onOpenBranchedCampaign: (Long) -> Unit = {},
+    onOpenAiConfig: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -395,6 +398,16 @@ fun GameTableScreen(
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                IconButton(
+                                    onClick = onOpenAiConfig,
+                                    modifier = Modifier.testTag("open_ai_config_button")
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.DataUsage,
+                                        contentDescription = "AI sağlayıcı, model ve kota",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                             if (!isExpandedLayout) {
                                 IconButton(
@@ -442,6 +455,14 @@ fun GameTableScreen(
                                             onClick = {
                                                 showOverflowMenu = false
                                                 showReaderSettingsSheet = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("AI Sağlayıcı, Model & Kota") },
+                                            leadingIcon = { Icon(Icons.Rounded.DataUsage, contentDescription = null) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                onOpenAiConfig()
                                             }
                                         )
                                     }
@@ -627,16 +648,34 @@ fun GameTableScreen(
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(s.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
                                             Spacer(modifier = Modifier.height(10.dp))
-                                            OutlinedButton(
-                                                onClick = viewModel::retryLastError,
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .height(48.dp)
-                                                    .testTag("retry_ai_button")
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text("Tekrar Dene")
+                                                if (s.category == AiFailureCategory.CONFIG) {
+                                                    Button(
+                                                        onClick = onOpenAiConfig,
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        modifier = Modifier
+                                                            .height(48.dp)
+                                                            .testTag("error_open_ai_config_button")
+                                                    ) {
+                                                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text("AI Ayarlarını Aç")
+                                                    }
+                                                }
+                                                OutlinedButton(
+                                                    onClick = viewModel::retryLastError,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .height(48.dp)
+                                                        .testTag("retry_ai_button")
+                                                ) {
+                                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text("Tekrar Dene")
+                                                }
                                             }
                                         }
                                     }
@@ -1144,6 +1183,30 @@ private fun StoryEntryItem(
                                 color = CriticalGold
                             )
                         }
+                    }
+                }
+                if (!entry.aiModelUsed.isNullOrBlank()) {
+                    val providerPrefix = entry.aiProviderLabel?.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+                    Row(
+                        modifier = Modifier
+                            .padding(start = 14.dp, bottom = 2.dp)
+                            .testTag("gm_model_badge_${entry.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "$providerPrefix${entry.aiModelUsed}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

@@ -3,10 +3,11 @@
     <cloud-backup>
         <include domain="database" path="." />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="kadim_zar_byok_secrets.xml" />
     </cloud-backup>
     <device-transfer>
         <include domain="database" path="." />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="kadim_zar_byok_secrets.xml" />
     </device-transfer>
 </data-extraction-rules>
-

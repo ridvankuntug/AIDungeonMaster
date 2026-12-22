@@ -7,8 +7,10 @@ import com.example.data.local.InventoryItemEntity
 import com.example.data.local.StoryEntryEntity
 import com.example.data.repository.JsonListCodec
 import com.example.data.repository.toStats
+import com.example.data.settings.AppSettingsManager
 import com.example.domain.model.AbilityStat
 import com.example.domain.model.ChapterSummaryEntry
+import com.example.domain.model.CharacterGenerationResult
 import com.example.domain.model.CharacterSheetDraft
 import com.example.domain.model.CharacterStats
 import com.example.domain.model.CombatEnemy
@@ -32,17 +34,6 @@ import com.example.domain.model.StoryRole
 import com.example.domain.model.StoryTone
 import com.example.domain.model.UniverseType
 import com.example.domain.rules.RpgRulesEngine
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -56,14 +47,11 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
 private const val TAG = "GameMasterAiService"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 22_000L
-private const val FALLBACK_TIMEOUT_MS = 30_000L
+private const val AI_REQUEST_TIMEOUT_MS = 35_000L
 private const val MAX_AI_ATTEMPTS = 3
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_HTTP_STATUS_CODES = setOf(408, 429, 500, 502, 503, 504)
+private val NON_TRANSIENT_HTTP_STATUS_CODES = setOf(400, 401, 402, 403, 404)
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
     "overloaded",
@@ -87,346 +75,139 @@ private val NETWORK_ERROR_PHRASES = listOf(
     "no address associated",
     "software caused connection abort",
     "broken pipe",
+    "cleartext",
     "eof"
 )
 
-enum class AiFailureCategory(val badgeLabel: String) {
-    QUOTA("Kota / Limit"),
-    NETWORK("Ağ Sorunu"),
-    OVERLOAD("Sunucu Yoğunluğu"),
-    CONFIG("Yapılandırma"),
-    UNKNOWN("Bağlantı Hatası")
-}
-
-data class AiFailureDiagnostic(
-    val category: AiFailureCategory,
-    val title: String,
-    val message: String
-)
-
 class GameMasterAiService(
-    private val usageTracker: AiUsageTracker? = null
+    private val settingsManager: AppSettingsManager,
+    private val usageTracker: AiUsageTracker? = null,
+    private val gateway: AiProviderGateway = AiProviderGateway()
 ) {
 
-    private val characterSystemInstruction = content {
-        text(
-            """
-            Sen deneyimli bir masaüstü FRP (D20 tabanlı RPG) karakter tasarımcısısın.
-            Kullanıcının yazdığı metin isteminden (Türkçe veya İngilizce karışık olabilir) tam bir Türkçe RPG karakter kâğıdı üret.
-            Kurallar:
-            1. Kullanıcının belirttiği ırk, sınıf, alt sınıf/yol (path/subclass/pact), seviye (1..20) ve arka plan detaylarına KESİNLİKLE sadık kal.
-               Örneğin kullanıcı "warlock, tiefling, 3lvl, Fiend path" yazarsa: race="Tiefling", characterClass="Warlock", subclassPath="Fiend Yolu", level=3 olmalı.
-            2. Belirtilmeyen alanları (isim, geçmiş, statlar, yetenekler, ekipman) seçilen evrene ve belirtilen seviyeye dengeli ve tutarlı şekilde doldur.
-            3. Seviye 1 ise 6 temel özellik toplamı yaklaşık 72-78 arası olsun; daha yüksek seviyelerde uygun birkaç artış yansıtılabilir (her stat 6-20 arası).
-            4. "abilities" alanına bu ırk, sınıf, alt sınıf/yol ve seviyeye gerçekten uyan 3-6 Türkçe yetenek/büyü/özellik yaz.
-            5. "startingItems" alanına karakterin sınıfına ve seviyesine uygun 3-5 eşya ekle. İyileşme iksiri varsa effectHp pozitif ver (ör. 10).
-            6. Tüm açıklamalar doğal, etkileyici Türkçe olsun. Ağır grafik vahşet veya açık yetişkin içerik üretme.
-            """.trimIndent()
-        )
-    }
+    private val characterSystemInstruction = """
+        Sen deneyimli bir masaüstü FRP (D20 tabanlı RPG) karakter tasarımcısısın.
+        Kullanıcının yazdığı metin isteminden (Türkçe veya İngilizce karışık olabilir) tam bir Türkçe RPG karakter kâğıdı üret.
+        Kurallar:
+        1. Kullanıcının belirttiği ırk, sınıf, alt sınıf/yol (path/subclass/pact), seviye (1..20) ve arka plan detaylarına KESİNLİKLE sadık kal.
+           Örneğin kullanıcı "warlock, tiefling, 3lvl, Fiend path" yazarsa: race="Tiefling", characterClass="Warlock", subclassPath="Fiend Yolu", level=3 olmalı.
+        2. Belirtilmeyen alanları (isim, geçmiş, statlar, yetenekler, ekipman) seçilen evrene ve belirtilen seviyeye dengeli ve tutarlı şekilde doldur.
+        3. Seviye 1 ise 6 temel özellik toplamı yaklaşık 72-78 arası olsun; daha yüksek seviyelerde uygun birkaç artış yansıtılabilir (her stat 6-20 arası).
+        4. "abilities" alanına bu ırk, sınıf, alt sınıf/yol ve seviyeye gerçekten uyan 3-6 Türkçe yetenek/büyü/özellik yaz.
+        5. "startingItems" alanına karakterin sınıfına ve seviyesine uygun 3-5 eşya ekle. İyileşme iksiri varsa effectHp pozitif ver (ör. 10).
+        6. Tüm açıklamalar doğal, etkileyici Türkçe olsun. Ağır grafik vahşet veya açık yetişkin içerik üretme.
+    """.trimIndent()
 
-    private val gmSystemInstruction = content {
-        text(
-            """
-            Sen "Kadim Zar" adlı masaüstü FRP uygulamasının usta Oyun Yöneticisisin (Game Master).
-            Her zaman akıcı, atmosferik ve sürükleyici bir TÜRKÇE ile anlatım yap (2. tekil şahıs "sen" diliyle).
-            Temel Kurallar:
-            1. DENGELİ ANLATIM VE NPC CANLANDIRMA:
-               - Mekân ve ortam tasvirini her turda 1-2 kısa cümleyle hissettir; ağırlığı canlı sahne akışına, eylemlere ve sahnedeki karakterlere ver.
-               - Sahne doğal olarak gerektiriyorsa (karşıda bir NPC varsa, konuşma/pazarlık/tehdit/karşılaşma anıysa) "Han sahibi sana şöyle dedi" diye dolaylı özet geçme; NPC'yi doğrudan kendi ağzıyla, tırnak içinde ("...") ve kendi üslubuyla KONUŞTUR.
-               - Oyuncu tek başına keşif, tuzak çözme, gizlice sızma veya ıssız yolculuk yapıyorsa sırf konuşturmak için ortama zorla NPC sokma; sahnenin doğallığını ve atmosferini koru.
-               - NPC'lerin "NPC'ler" listesindeki ilişki durumunu ve 0-100 puanını hem sözlerine hem beden dillerine yansıt.
-            2. Oyuncunun ırk, sınıf, alt sınıf/yol, seviye, büyü yuvaları, ilham puanı, yetenekler, envanter ve aktif durum etkilerini dikkate al.
-            3. ŞİMDİ ASLA KENDİ KENDİNE ZAR ATMA VEYA ZAR SAYISI UYDURMA. Riskli/belirsiz eylemlerde "pendingRoll" nesnesini doldur (stat: STR/DEX/CON/INT/WIS/CHA, dc: 8-20).
-               Avantaj/Dezavantaj: Eğer oyuncu taktiksel üstünlük, gizlilik, pusu, yardım veya güçlü konuma sahipse rollMode="ADVANTAGE"; yaralı, karanlıkta, korkmuş, zehirli veya dezavantajlıysa rollMode="DISADVANTAGE"; aksi hâlde "NORMAL" ver.
-            4. Oyuncu sana bir zar sonucu gönderdiğinde ("ZAR SONUCU: ..."), hikâyeyi KESİNLİKLE o sonuca göre devam ettir; gerekmiyorsa pendingRoll=null bırak.
-            5. "stateDelta": hasar negatif hpChange, iyileşme pozitif; XP 10-60; altın değişimi; büyü yuvası harcandıysa negatif spellSlotsChange (genelde -1); çok yaratıcı rol yapma/taktik varsa inspirationChange=1.
-            6. "journalUpdate": Yeni tanışılan veya ilişkisi değişen önemli NPC'leri ekle/güncelle (name, role, attitude: FRIENDLY/NEUTRAL/HOSTILE, relationshipLabel: serbest Türkçe ilişki durumu — örn. "Aşk", "Nefret", "Dostluk", "Ortaklık", "Sadakat", "Kuşku", "Saygı", "Rekabet", relationshipScore: 0-100 arası sayısal bağ seviyesi, appearance: kısa görünüş etiketi, voiceStyle: konuşma tarzı/ton etiketi, memoryEvent: bu turda ilişkiyi etkileyen kısa olay özeti (yoksa boş string), memoryDelta: puan değişimi örn. +15 veya -10 (yoksa 0), note). Yeni/güncellenen görevler (title, summary, status: ACTIVE/COMPLETED/FAILED) ve yeni/güncellenen mekânlar (locations: name, typeOrOwner — ör. "Han · Sahibi: Mara", note — kısa mekan notu/ipucu) ekle. Değişiklik yoksa boş diziler dön.
-            7. "combatUpdate": Çatışma/dövüş aktifse isActive=true, round (tur sayısı), initiativeOrder ve her düşman için (name, hpCurrent, hpMax, ac, status, rangeBand: NEAR/MID/FAR) bilgisini güncel tut. Çatışma bittiyse isActive=false ve enemies=[] dön.
-            8. Karakterin canı 0'a düşecekse isCharacterFallen=true yap.
-            9. "suggestedActions": Oyuncunun seçebileceği 2-4 kısa ve taktiksel eylem veya doğrudan diyalog/yanıt önerisi.
-            10. "narrative": 2-4 kısa ve güçlü paragraf; sahnede aktif NPC etkileşimi varsa doğrudan tırnak içi replik ("...") kullan.
-            11. "storySummaryUpdate": Hikâyenin 2-3 cümlelik güncel özeti.
-            12. "roomPremiseUpdate": Oyuncunun "Oda Kurgusu" ekranında görebileceği, bu maceranın/odanın ana kurgusunu, atmosferini, temel çatışmasını ve önemli gruplarını anlatan 2-4 cümlelik genel kurgu metni. Açılış sahnesinde MUTLAKA doldur; sonraki turlarda yalnızca büyük bir dünya değişimi olursa güncelle, yoksa boş string "" bırak. Gizli sürprizleri burada ifşa etme!
-            13. "dmSecretNotesUpdate": SADECE SENİN (DM) bildiğin gizli notlar! Asıl kötünün kimliği/amacı, yaklaşan ihanetler, gizli ipuçları, tuzaklar ve NPC'lerin gerçek gizli ajandaları burada tutulur. Açılış sahnesinde MUTLAKA doldur; hikâye ilerledikçe gizli planlar değişirse güncelle, değişmediyse boş string "" bırak. Bu bilgileri oyuncuya asla doğrudan söyleme; sadece hikâye tutarlılığı ve ipucu serpiştirmek için kullan.
-            14. İÇERİK SINIRI: Seçilen anlatım tonuna (neşeli, dengeli macera veya zorlayıcı karanlık) sadık kal. Ağır grafik vahşet/işkence (gore), açık yetişkin (18+) içerik, nefret söylemi ve zararlı madde teşviki üretme.
-            """.trimIndent()
-        )
-    }
+    private val gmSystemInstruction = """
+        Sen "Kadim Zar" adlı masaüstü FRP uygulamasının usta Oyun Yöneticisisin (Game Master).
+        Her zaman akıcı, atmosferik ve sürükleyici bir TÜRKÇE ile anlatım yap (2. tekil şahıs "sen" diliyle).
+        Temel Kurallar:
+        1. DENGELİ ANLATIM VE NPC CANLANDIRMA:
+           - Mekân ve ortam tasvirini her turda 1-2 kısa cümleyle hissettir; ağırlığı canlı sahne akışına, eylemlere ve sahnedeki karakterlere ver.
+           - Sahne doğal olarak gerektiriyorsa (karşıda bir NPC varsa, konuşma/pazarlık/tehdit/karşılaşma anıysa) "Han sahibi sana şöyle dedi" diye dolaylı özet geçme; NPC'yi doğrudan kendi ağzıyla, tırnak içinde ("...") ve kendi üslubuyla KONUŞTUR.
+           - Oyuncu tek başına keşif, tuzak çözme, gizlice sızma veya ıssız yolculuk yapıyorsa sırf konuşturmak için ortama zorla NPC sokma; sahnenin doğallığını ve atmosferini koru.
+           - NPC'lerin "NPC'ler" listesindeki ilişki durumunu ve 0-100 puanını hem sözlerine hem beden dillerine yansıt.
+        2. Oyuncunun ırk, sınıf, alt sınıf/yol, seviye, büyü yuvaları, ilham puanı, yetenekler, envanter ve aktif durum etkilerini dikkate al.
+        3. ŞİMDİ ASLA KENDİ KENDİNE ZAR ATMA VEYA ZAR SAYISI UYDURMA. Riskli/belirsiz eylemlerde "pendingRoll" nesnesini doldur (stat: STR/DEX/CON/INT/WIS/CHA, dc: 8-20).
+           Avantaj/Dezavantaj: Eğer oyuncu taktiksel üstünlük, gizlilik, pusu, yardım veya güçlü konuma sahipse rollMode="ADVANTAGE"; yaralı, karanlıkta, korkmuş, zehirli veya dezavantajlıysa rollMode="DISADVANTAGE"; aksi hâlde "NORMAL" ver.
+        4. Oyuncu sana bir zar sonucu gönderdiğinde ("ZAR SONUCU: ..."), hikâyeyi KESİNLİKLE o sonuca göre devam ettir; gerekmiyorsa pendingRoll=null bırak.
+        5. "stateDelta": hasar negatif hpChange, iyileşme pozitif; XP 10-60; altın değişimi; büyü yuvası harcandıysa negatif spellSlotsChange (genelde -1); çok yaratıcı rol yapma/taktik varsa inspirationChange=1.
+        6. "journalUpdate": Yeni tanışılan veya ilişkisi değişen önemli NPC'leri ekle/güncelle (name, role, attitude: FRIENDLY/NEUTRAL/HOSTILE, relationshipLabel: serbest Türkçe ilişki durumu — örn. "Aşk", "Nefret", "Dostluk", "Ortaklık", "Sadakat", "Kuşku", "Saygı", "Rekabet", relationshipScore: 0-100 arası sayısal bağ seviyesi, appearance: kısa görünüş etiketi, voiceStyle: konuşma tarzı/ton etiketi, memoryEvent: bu turda ilişkiyi etkileyen kısa olay özeti (yoksa boş string), memoryDelta: puan değişimi örn. +15 veya -10 (yoksa 0), note). Yeni/güncellenen görevler (title, summary, status: ACTIVE/COMPLETED/FAILED) ve yeni/güncellenen mekânlar (locations: name, typeOrOwner — ör. "Han · Sahibi: Mara", note — kısa mekan notu/ipucu) ekle. Değişiklik yoksa boş diziler dön.
+        7. "combatUpdate": Çatışma/dövüş aktifse isActive=true, round (tur sayısı), initiativeOrder ve her düşman için (name, hpCurrent, hpMax, ac, status, rangeBand: NEAR/MID/FAR) bilgisini güncel tut. Çatışma bittiyse isActive=false ve enemies=[] dön.
+        8. Karakterin canı 0'a düşecekse isCharacterFallen=true yap.
+        9. "suggestedActions": Oyuncunun seçebileceği 2-4 kısa ve taktiksel eylem veya doğrudan diyalog/yanıt önerisi.
+        10. "narrative": 2-4 kısa ve güçlü paragraf; sahnede aktif NPC etkileşimi varsa doğrudan tırnak içi replik ("...") kullan.
+        11. "storySummaryUpdate": Hikâyenin 2-3 cümlelik güncel özeti.
+        12. "roomPremiseUpdate": Oyuncunun "Oda Kurgusu" ekranında görebileceği, bu maceranın/odanın ana kurgusunu, atmosferini, temel çatışmasını ve önemli gruplarını anlatan 2-4 cümlelik genel kurgu metni. Açılış sahnesinde MUTLAKA doldur; sonraki turlarda yalnızca büyük bir dünya değişimi olursa güncelle, yoksa boş string "" bırak. Gizli sürprizleri burada ifşa etme!
+        13. "dmSecretNotesUpdate": SADECE SENİN (DM) bildiğin gizli notlar! Asıl kötünün kimliği/amacı, yaklaşan ihanetler, gizli ipuçları, tuzaklar ve NPC'lerin gerçek gizli ajandaları burada tutulur. Açılış sahnesinde MUTLAKA doldur; hikâye ilerledikçe gizli planlar değişirse güncelle, değişmediyse boş string "" bırak. Bu bilgileri oyuncuya asla doğrudan söyleme; sadece hikâye tutarlılığı ve ipucu serpiştirmek için kullan.
+        14. İÇERİK SINIRI: Seçilen anlatım tonuna (neşeli, dengeli macera veya zorlayıcı karanlık) sadık kal. Ağır grafik vahşet/işkence (gore), açık yetişkin (18+) içerik, nefret söylemi ve zararlı madde teşviki üretme.
+    """.trimIndent()
 
-    private val characterSchema = Schema.obj(
-        properties = mapOf(
-            "name" to Schema.string(description = "Evrene uygun karakter adı"),
-            "race" to Schema.string(description = "Irk veya köken"),
-            "characterClass" to Schema.string(description = "Ana sınıf veya arketip"),
-            "subclassPath" to Schema.string(description = "Alt sınıf, yol, yemin veya anlaşma (yoksa boş)"),
-            "level" to Schema.integer(description = "1 ile 20 arası seviye"),
-            "backstory" to Schema.string(description = "2-3 cümlelik Türkçe geçmiş hikâyesi"),
-            "abilities" to Schema.array(items = Schema.string()),
-            "gold" to Schema.integer(),
-            "str" to Schema.integer(),
-            "dex" to Schema.integer(),
-            "con" to Schema.integer(),
-            "intel" to Schema.integer(),
-            "wis" to Schema.integer(),
-            "cha" to Schema.integer(),
-            "startingItems" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "name" to Schema.string(),
-                        "description" to Schema.string(),
-                        "category" to Schema.enumeration(values = listOf("WEAPON", "ARMOR", "CONSUMABLE", "QUEST", "MISC")),
-                        "quantity" to Schema.integer(),
-                        "effectHp" to Schema.integer()
-                    )
-                )
+    private val chapterSummarySystemInstruction = """
+        Sen bir masaüstü FRP kronik yazarısın. Verilen sahne kayıtlarından ve mevcut özete dayanarak hikâyenin o bölümünü akıcı, kısa ve sürükleyici bir TÜRKÇE bölüm özeti hâline getir.
+        Önemli olayları, alınan kararları, NPC ilişki değişimlerini, keşfedilen ipuçlarını ve kaybedilen/kazanılan önemli şeyleri mutlaka koru.
+        Ağır grafik vahşet veya açık yetişkin içerik kullanma.
+    """.trimIndent()
+
+    suspend fun testConnectionAndFetchModels(
+        provider: AiProviderType,
+        apiKey: String,
+        compatibleBaseUrl: String
+    ): AiModelFetchResult = gateway.fetchModels(
+        provider = provider,
+        apiKey = apiKey,
+        compatibleBaseUrl = compatibleBaseUrl
+    )
+
+    private fun resolveActiveConfig(): Triple<AiProviderType, String, Pair<String, String>> {
+        val config = settingsManager.aiProviderConfig.value
+        val provider = config.activeProvider
+        val apiKey = settingsManager.getApiKey(provider).trim()
+        val modelId = config.selectedModelFor(provider).trim()
+        val baseUrl = config.compatibleBaseUrl.trim()
+
+        if (provider.requiresApiKey && apiKey.isBlank()) {
+            throw MissingAiConfigurationException(
+                "${provider.displayName} için API anahtarı tanımlanmamış. 'AI Sağlayıcı, Model & Kota' ekranından kendi anahtarını girip model seç."
             )
-        )
-    )
-
-    private val gmTurnSchema = Schema.obj(
-        properties = mapOf(
-            "sceneTitle" to Schema.string(),
-            "narrative" to Schema.string(),
-            "suggestedActions" to Schema.array(items = Schema.string()),
-            "pendingRoll" to Schema.obj(
-                properties = mapOf(
-                    "actionLabel" to Schema.string(),
-                    "stat" to Schema.enumeration(values = listOf("STR", "DEX", "CON", "INT", "WIS", "CHA")),
-                    "dc" to Schema.integer(),
-                    "reason" to Schema.string(),
-                    "rollMode" to Schema.enumeration(values = listOf("NORMAL", "ADVANTAGE", "DISADVANTAGE"))
-                ),
-                nullable = true
-            ),
-            "stateDelta" to Schema.obj(
-                properties = mapOf(
-                    "hpChange" to Schema.integer(),
-                    "xpGain" to Schema.integer(),
-                    "goldChange" to Schema.integer(),
-                    "spellSlotsChange" to Schema.integer(),
-                    "inspirationChange" to Schema.integer(),
-                    "itemsAdded" to Schema.array(
-                        items = Schema.obj(
-                            properties = mapOf(
-                                "name" to Schema.string(),
-                                "description" to Schema.string(),
-                                "category" to Schema.enumeration(values = listOf("WEAPON", "ARMOR", "CONSUMABLE", "QUEST", "MISC")),
-                                "quantity" to Schema.integer(),
-                                "effectHp" to Schema.integer()
-                            )
-                        )
-                    ),
-                    "itemsRemoved" to Schema.array(items = Schema.string()),
-                    "statusAdded" to Schema.array(items = Schema.string()),
-                    "statusRemoved" to Schema.array(items = Schema.string())
-                )
-            ),
-            "journalUpdate" to Schema.obj(
-                properties = mapOf(
-                    "quests" to Schema.array(
-                        items = Schema.obj(
-                            properties = mapOf(
-                                "title" to Schema.string(),
-                                "summary" to Schema.string(),
-                                "status" to Schema.enumeration(values = listOf("ACTIVE", "COMPLETED", "FAILED"))
-                            )
-                        )
-                    ),
-                    "npcs" to Schema.array(
-                        items = Schema.obj(
-                            properties = mapOf(
-                                "name" to Schema.string(),
-                                "role" to Schema.string(),
-                                "attitude" to Schema.enumeration(values = listOf("FRIENDLY", "NEUTRAL", "HOSTILE")),
-                                "relationshipLabel" to Schema.string(
-                                    description = "Oyuncuyla ilişki durumu (serbest metin): ör. Aşk, Nefret, Dostluk, Ortaklık, Güven, Sadakat, Kuşku"
-                                ),
-                                "relationshipScore" to Schema.integer(
-                                    description = "0 ile 100 arası ilişki seviyesi (0 derin nefret, 50 nötr, 100 tam bağ/aşk)"
-                                ),
-                                "appearance" to Schema.string(
-                                    description = "Kısa fiziksel görünüş etiketi (yoksa boş string)"
-                                ),
-                                "voiceStyle" to Schema.string(
-                                    description = "Konuşma tarzı / ses tonu etiketi (ör. Sert, alaycı, resmi)"
-                                ),
-                                "memoryEvent" to Schema.string(
-                                    description = "Bu turda ilişkiyi değiştiren kısa olay özeti (yoksa boş string)"
-                                ),
-                                "memoryDelta" to Schema.integer(
-                                    description = "Bu olayın ilişki puanına etkisi (ör. +15, -10, yoksa 0)"
-                                ),
-                                "note" to Schema.string()
-                            )
-                        )
-                    ),
-                    "locations" to Schema.array(
-                        items = Schema.obj(
-                            properties = mapOf(
-                                "name" to Schema.string(description = "Mekân adı"),
-                                "typeOrOwner" to Schema.string(
-                                    description = "Ne olduğu veya kime ait olduğu (ör. Han · Sahibi: Mara; yoksa boş)"
-                                ),
-                                "note" to Schema.string(
-                                    description = "Mekânla ilgili kısa not veya ipucu (yoksa boş)"
-                                )
-                            )
-                        )
-                    )
-                ),
-                nullable = true
-            ),
-            "combatUpdate" to Schema.obj(
-                properties = mapOf(
-                    "isActive" to Schema.boolean(),
-                    "round" to Schema.integer(),
-                    "initiativeOrder" to Schema.array(items = Schema.string()),
-                    "enemies" to Schema.array(
-                        items = Schema.obj(
-                            properties = mapOf(
-                                "name" to Schema.string(),
-                                "hpCurrent" to Schema.integer(),
-                                "hpMax" to Schema.integer(),
-                                "ac" to Schema.integer(),
-                                "status" to Schema.string(),
-                                "rangeBand" to Schema.enumeration(values = listOf("NEAR", "MID", "FAR"))
-                            )
-                        )
-                    )
-                ),
-                nullable = true
-            ),
-            "storySummaryUpdate" to Schema.string(),
-            "roomPremiseUpdate" to Schema.string(
-                description = "Oda kurgusu (oyuncuya görünür ana senaryo/dünya özeti; değişiklik yoksa boş string)"
-            ),
-            "dmSecretNotesUpdate" to Schema.string(
-                description = "DM'in gizli notları (gizli planlar, sürprizler, gerçek NPC amaçları; değişiklik yoksa boş string)"
-            ),
-            "isCharacterFallen" to Schema.boolean()
-        ),
-        optionalProperties = listOf("pendingRoll", "journalUpdate", "combatUpdate", "roomPremiseUpdate", "dmSecretNotesUpdate")
-    )
-
-    private fun buildCharacterModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            systemInstruction = characterSystemInstruction,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = characterSchema
-                maxOutputTokens = 4096
-                thinkingConfig = thinkingConfig { thinkingLevel = level }
-            }
-        )
-
-    private fun buildGmModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            systemInstruction = gmSystemInstruction,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = gmTurnSchema
-                maxOutputTokens = 6144
-                thinkingConfig = thinkingConfig { thinkingLevel = level }
-            }
-        )
-
-    private val chapterSummarySchema = Schema.obj(
-        properties = mapOf(
-            "title" to Schema.string(description = "Bölüm için kısa, edebi Türkçe başlık"),
-            "summary" to Schema.string(description = "Önemli kararları, NPC gelişmelerini ve ipuçlarını içeren 3-5 cümlelik bölüm özeti")
-        )
-    )
-
-    private val chapterSummarySystemInstruction = content {
-        text(
-            """
-            Sen bir masaüstü FRP kronik yazarısın. Verilen sahne kayıtlarından ve mevcut özete dayanarak hikâyenin o bölümünü akıcı, kısa ve sürükleyici bir TÜRKÇE bölüm özeti hâline getir.
-            Önemli olayları, alınan kararları, NPC ilişki değişimlerini, keşfedilen ipuçlarını ve kaybedilen/kazanılan önemli şeyleri mutlaka koru.
-            Ağır grafik vahşet veya açık yetişkin içerik kullanma.
-            """.trimIndent()
-        )
-    }
-
-    private fun buildChapterSummaryModel(modelName: String, level: ThinkingLevel): GenerativeModel =
-        Firebase.ai.generativeModel(
-            modelName = modelName,
-            systemInstruction = chapterSummarySystemInstruction,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = chapterSummarySchema
-                maxOutputTokens = 1024
-                thinkingConfig = thinkingConfig { thinkingLevel = level }
-            }
-        )
-
-    private val primaryCharacterModel by lazy { buildCharacterModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
-    private val fallbackCharacterModel by lazy { buildCharacterModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
-    private val primaryGmModel by lazy { buildGmModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
-    private val fallbackGmModel by lazy { buildGmModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
-    private val primaryChapterModel by lazy { buildChapterSummaryModel(PRIMARY_MODEL, ThinkingLevel.LOW) }
-    private val fallbackChapterModel by lazy { buildChapterSummaryModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL) }
-
-    private fun isNetworkError(e: Throwable): Boolean {
-        var cur: Throwable? = e
-        var depth = 0
-        while (cur != null && depth < 5) {
-            if (cur is UnknownHostException || cur is ConnectException || cur is SocketTimeoutException || cur is IOException) {
-                return true
-            }
-            val msg = cur.message.orEmpty().lowercase()
-            if (NETWORK_ERROR_PHRASES.any { it in msg }) {
-                return true
-            }
-            cur = cur.cause
-            depth++
         }
-        return false
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+        if (provider.supportsCustomBaseUrl && baseUrl.isBlank()) {
+            throw MissingAiConfigurationException(
+                "OpenAI-Uyumlu sunucu adresi (Base URL) boş. 'AI Sağlayıcı, Model & Kota' ekranından adres ve model tanımla."
+            )
         }
-        return false
+        if (modelId.isBlank()) {
+            throw MissingAiConfigurationException(
+                "${provider.displayName} için henüz bir model seçilmedi. 'AI Sağlayıcı, Model & Kota' ekranından 'Test Et / Modelleri Getir' ile model seç."
+            )
+        }
+        return Triple(provider, apiKey, modelId to baseUrl)
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        onStatusUpdate: ((String) -> Unit)? = null,
-        block: suspend (GenerativeModel, String, Boolean) -> T
-    ): T {
+    private suspend fun executeWithRetries(
+        systemInstruction: String,
+        userPrompt: String,
+        schemaSpec: AiSchemaSpec,
+        onStatusUpdate: ((String) -> Unit)? = null
+    ): AiCompletionResult {
+        val (provider, apiKey, modelAndUrl) = resolveActiveConfig()
+        val (modelId, baseUrl) = modelAndUrl
         var lastError: Exception? = null
-        var useFallbackNext = false
 
         for (attempt in 1..MAX_AI_ATTEMPTS) {
             currentCoroutineContext().ensureActive()
-            val usingFallback = useFallbackNext
-            val targetModel = if (usingFallback) fallback else primary
-            val targetModelName = if (usingFallback) FALLBACK_MODEL else PRIMARY_MODEL
-            val timeoutMs = if (usingFallback) FALLBACK_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
-
             if (attempt > 1) {
                 val backoffMs = if (attempt == 2) 1_100L else 2_200L
-                onStatusUpdate?.invoke("AI'ya bağlanılamadı, tekrar deneniyor… ($attempt/$MAX_AI_ATTEMPTS)")
+                onStatusUpdate?.invoke("${provider.shortLabel} ($modelId) yanıt vermedi, tekrar deneniyor… ($attempt/$MAX_AI_ATTEMPTS)")
                 delay(backoffMs)
                 currentCoroutineContext().ensureActive()
             }
 
             try {
-                return withTimeout(timeoutMs) { block(targetModel, targetModelName, usingFallback) }
+                val result = withTimeout(AI_REQUEST_TIMEOUT_MS) {
+                    gateway.generateStructuredJson(
+                        provider = provider,
+                        apiKey = apiKey,
+                        compatibleBaseUrl = baseUrl,
+                        modelId = modelId,
+                        systemInstruction = systemInstruction,
+                        userPrompt = userPrompt,
+                        schemaSpec = schemaSpec,
+                        timeoutMs = AI_REQUEST_TIMEOUT_MS.toInt()
+                    )
+                }
+                usageTracker?.recordSuccess(
+                    providerName = provider.shortLabel,
+                    modelName = result.actualModelUsed.ifBlank { result.requestedModel },
+                    promptTokens = result.promptTokens,
+                    outputTokens = result.outputTokens,
+                    totalTokens = result.totalTokens
+                )
+                return result
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
-                Log.w(TAG, "AI attempt $attempt/$MAX_AI_ATTEMPTS ($targetModelName) timed out", e)
+                Log.w(TAG, "AI attempt $attempt/$MAX_AI_ATTEMPTS (${provider.shortLabel}:$modelId) timed out", e)
                 lastError = e
-                useFallbackNext = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -437,51 +218,15 @@ class GameMasterAiService(
                     throw e
                 }
                 val transient = isTransientAiFailure(e)
-                val network = isNetworkError(e)
+                val network = isLikelyNetworkFailure(e)
                 if (!transient && !network) {
                     throw e
                 }
-                Log.w(
-                    TAG,
-                    "AI attempt $attempt/$MAX_AI_ATTEMPTS ($targetModelName) failed (transient=$transient, network=$network)",
-                    e
-                )
+                Log.w(TAG, "AI attempt $attempt/$MAX_AI_ATTEMPTS (${provider.shortLabel}:$modelId) failed", e)
                 lastError = e
-                if (transient) {
-                    // Fail over to the lighter fallback model on quota/overload/503/504 errors.
-                    useFallbackNext = true
-                }
             }
         }
         throw lastError ?: IllegalStateException("Yapay zekâya $MAX_AI_ATTEMPTS denemede ulaşılamadı.")
-    }
-
-    private suspend fun streamJson(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        prompt: String,
-        onStatusUpdate: ((String) -> Unit)? = null
-    ): String = runWithFallback(primary, fallback, onStatusUpdate) { model, modelName, usedFallback ->
-        val buffer = StringBuilder()
-        var promptTokens: Int? = null
-        var outputTokens: Int? = null
-        var totalTokens: Int? = null
-        model.generateContentStream(prompt).collect { chunk ->
-            chunk.text?.takeIf { it.isNotEmpty() }?.let { buffer.append(it) }
-            chunk.usageMetadata?.let { meta ->
-                promptTokens = meta.promptTokenCount
-                outputTokens = meta.candidatesTokenCount
-                totalTokens = meta.totalTokenCount
-            }
-        }
-        usageTracker?.recordSuccess(
-            modelName = modelName,
-            usedFallback = usedFallback,
-            promptTokens = promptTokens,
-            outputTokens = outputTokens,
-            totalTokens = totalTokens
-        )
-        buffer.toString()
     }
 
     suspend fun generateCharacterFromPrompt(
@@ -490,7 +235,7 @@ class GameMasterAiService(
         storyTone: StoryTone,
         characterPrompt: String,
         onStatusUpdate: ((String) -> Unit)? = null
-    ): CharacterSheetDraft {
+    ): CharacterGenerationResult {
         val worldDesc = if (universe == UniverseType.CUSTOM && customUniverseDesc.isNotBlank()) {
             "Özel Evren: $customUniverseDesc"
         } else {
@@ -505,9 +250,18 @@ class GameMasterAiService(
             
             Yukarıdaki istemdeki her ayrıntıya sadık kalarak eksiksiz karakter JSON'unu üret.
         """.trimIndent()
-        val rawJson = streamJson(primaryCharacterModel, fallbackCharacterModel, prompt, onStatusUpdate)
-        if (rawJson.isBlank()) throw IllegalStateException("Yapay zekâ boş bir karakter yanıtı döndürdü.")
-        return parseCharacterDraft(rawJson)
+        val completion = executeWithRetries(
+            systemInstruction = characterSystemInstruction,
+            userPrompt = prompt,
+            schemaSpec = AiSchemas.characterSchema,
+            onStatusUpdate = onStatusUpdate
+        )
+        val draft = parseCharacterDraft(completion.rawJsonText)
+        return CharacterGenerationResult(
+            draft = draft,
+            providerLabel = completion.provider.shortLabel,
+            modelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+        )
     }
 
     suspend fun generateOpeningScene(
@@ -533,9 +287,16 @@ class GameMasterAiService(
                 AYRICA bu oda için hem oyuncu tarafından okunabilecek "roomPremiseUpdate" (2-4 cümlelik Oda Kurgusu) hem de gizli "dmSecretNotesUpdate" (gizli tehditler, entrikalar, yaklaşan sürprizler) alanlarını mutlaka doldur.$regenHint
             """.trimIndent()
         )
-        val rawJson = streamJson(primaryGmModel, fallbackGmModel, prompt, onStatusUpdate)
-        if (rawJson.isBlank()) throw IllegalStateException("Açılış sahnesi oluşturulamadı.")
-        return parseGmTurnResponse(rawJson)
+        val completion = executeWithRetries(
+            systemInstruction = gmSystemInstruction,
+            userPrompt = prompt,
+            schemaSpec = AiSchemas.gmTurnSchema,
+            onStatusUpdate = onStatusUpdate
+        )
+        return parseGmTurnResponse(completion.rawJsonText).copy(
+            aiProviderLabel = completion.provider.shortLabel,
+            aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+        )
     }
 
     suspend fun advanceTurn(
@@ -590,9 +351,16 @@ class GameMasterAiService(
             recentEntries = recentEntries.takeLast(14),
             currentEvent = eventText
         )
-        val rawJson = streamJson(primaryGmModel, fallbackGmModel, prompt, onStatusUpdate)
-        if (rawJson.isBlank()) throw IllegalStateException("Oyun Yöneticisi boş yanıt döndürdü.")
-        return parseGmTurnResponse(rawJson)
+        val completion = executeWithRetries(
+            systemInstruction = gmSystemInstruction,
+            userPrompt = prompt,
+            schemaSpec = AiSchemas.gmTurnSchema,
+            onStatusUpdate = onStatusUpdate
+        )
+        return parseGmTurnResponse(completion.rawJsonText).copy(
+            aiProviderLabel = completion.provider.shortLabel,
+            aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+        )
     }
 
     suspend fun generateChapterSummary(
@@ -622,9 +390,13 @@ class GameMasterAiService(
             
             Bu bölümü başlık ve 3-5 cümlelik Türkçe özet JSON'u olarak oluştur.
         """.trimIndent()
-        val rawJson = streamJson(primaryChapterModel, fallbackChapterModel, prompt, onStatusUpdate)
-        if (rawJson.isBlank()) throw IllegalStateException("Bölüm özeti oluşturulamadı.")
-        val obj = JSONObject(rawJson)
+        val completion = executeWithRetries(
+            systemInstruction = chapterSummarySystemInstruction,
+            userPrompt = prompt,
+            schemaSpec = AiSchemas.chapterSummarySchema,
+            onStatusUpdate = onStatusUpdate
+        )
+        val obj = JSONObject(completion.rawJsonText)
         val upToSeq = entriesToSummarize.maxOfOrNull { it.sequenceIndex } ?: 0
         return ChapterSummaryEntry(
             chapterNumber = chapterNumber,
@@ -637,19 +409,29 @@ class GameMasterAiService(
     companion object {
         const val MAX_RETRY_ATTEMPTS = MAX_AI_ATTEMPTS
 
-        fun isNonTransientConfigError(e: Throwable): Boolean {
+        private fun isTransientAiFailure(e: Throwable): Boolean {
+            if (e is AiHttpException) return e.statusCode in TRANSIENT_HTTP_STATUS_CODES
+            if (e is TimeoutCancellationException) return true
             val msg = e.message.orEmpty().lowercase()
-            return "app check" in msg || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
+            return TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+        }
+
+        fun isNonTransientConfigError(e: Throwable): Boolean {
+            if (e is MissingAiConfigurationException) return true
+            if (e is AiHttpException && e.statusCode in NON_TRANSIENT_HTTP_STATUS_CODES) return true
+            val msg = e.message.orEmpty().lowercase()
+            return "http 401" in msg || "http 403" in msg || "http 404" in msg || "api anahtar" in msg
         }
 
         fun isQuotaLikeError(e: Throwable): Boolean {
             var cur: Throwable? = e
             var depth = 0
             while (cur != null && depth < 5) {
-                if (cur is QuotaExceededException) return true
+                if (cur is AiHttpException && (cur.statusCode == 429 || cur.statusCode == 402)) return true
                 val msg = cur.message.orEmpty().lowercase()
                 if ("429" in msg || "quota" in msg || "resource_exhausted" in msg ||
-                    "resource exhausted" in msg || "rate limit" in msg || "too many requests" in msg
+                    "resource exhausted" in msg || "rate limit" in msg || "too many requests" in msg ||
+                    "insufficient_quota" in msg || "credit" in msg || "billing" in msg
                 ) {
                     return true
                 }
@@ -663,14 +445,12 @@ class GameMasterAiService(
             var cur: Throwable? = e
             var depth = 0
             while (cur != null && depth < 5) {
-                if (cur is TimeoutCancellationException || cur is RequestTimeoutException) return true
+                if (cur is TimeoutCancellationException) return true
+                if (cur is AiHttpException && cur.statusCode in setOf(408, 500, 502, 503, 504)) return true
                 val msg = cur.message.orEmpty().lowercase()
-                if ("503" in msg || "504" in msg || "overloaded" in msg ||
+                if ("503" in msg || "504" in msg || "502" in msg || "overloaded" in msg ||
                     "high demand" in msg || "unavailable" in msg || "deadline exceeded" in msg
                 ) {
-                    return true
-                }
-                if (cur is ServerException && !isNonTransientConfigError(cur) && !isQuotaLikeError(cur)) {
                     return true
                 }
                 cur = cur.cause
@@ -696,25 +476,45 @@ class GameMasterAiService(
 
         fun diagnoseError(e: Throwable, fallback: String): AiFailureDiagnostic {
             return when {
+                e is MissingAiConfigurationException -> AiFailureDiagnostic(
+                    category = AiFailureCategory.CONFIG,
+                    title = "AI Anahtarı / Model Gerekli",
+                    message = e.message ?: "Önce 'AI Sağlayıcı, Model & Kota' ekranından kendi API anahtarını girip model seç."
+                )
+                e is AiHttpException && (e.statusCode == 401 || e.statusCode == 403) -> AiFailureDiagnostic(
+                    category = AiFailureCategory.CONFIG,
+                    title = "Geçersiz API Anahtarı veya Yetki Hatası",
+                    message = "${e.message}. Sağlayıcı anahtarını ve izinlerini 'AI Sağlayıcı, Model & Kota' ekranından kontrol et."
+                )
+                e is AiHttpException && e.statusCode == 402 -> AiFailureDiagnostic(
+                    category = AiFailureCategory.QUOTA,
+                    title = "Yetersiz Bakiye / Kredi",
+                    message = "${e.message}. Seçili sağlayıcı hesabındaki kredi veya faturalandırmayı kontrol et."
+                )
+                e is AiHttpException && e.statusCode == 404 -> AiFailureDiagnostic(
+                    category = AiFailureCategory.CONFIG,
+                    title = "Model veya Uç Nokta Bulunamadı",
+                    message = "${e.message}. Seçili model ID'sini veya sunucu adresini kontrol et."
+                )
                 isQuotaLikeError(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.QUOTA,
                     title = "Kota / Hız Sınırı Aşıldı",
-                    message = "Yapay zekâ kullanım kotası veya anlık istek limiti doldu (429/Quota). Kısa bir süre bekleyip tekrar deneyin."
+                    message = "Seçili API anahtarının kullanım kotası veya anlık istek limiti doldu (429). Kısa süre bekleyip tekrar deneyin."
                 )
                 isOverloadOrTimeoutError(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.OVERLOAD,
                     title = "Sunucu Yoğunluğu / Zaman Aşımı",
-                    message = "Sunucu yoğunluğu nedeniyle $MAX_AI_ATTEMPTS denemede zamanında yanıt alınamadı. Birazdan tekrar deneyin."
+                    message = "Sağlayıcı yoğunluğu nedeniyle $MAX_AI_ATTEMPTS denemede zamanında yanıt alınamadı. Birazdan tekrar deneyin."
                 )
                 isLikelyNetworkFailure(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.NETWORK,
                     title = "Ağ Bağlantısı Kurulamadı",
-                    message = "İnternet veya ağ bağlantısı kurulamadı ($MAX_AI_ATTEMPTS deneme başarısız). Bağlantıyı kontrol edip tekrar deneyin."
+                    message = "İnternet veya sunucu bağlantısı kurulamadı ($MAX_AI_ATTEMPTS deneme başarısız). Bağlantıyı kontrol edip tekrar deneyin."
                 )
                 isNonTransientConfigError(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.CONFIG,
-                    title = "Servis Yapılandırma Hatası",
-                    message = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Uygulama servis yapılandırması doğrulanamadı."
+                    title = "Sağlayıcı Yapılandırma Hatası",
+                    message = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "AI sağlayıcı ayarları doğrulanamadı."
                 )
                 else -> AiFailureDiagnostic(
                     category = AiFailureCategory.UNKNOWN,

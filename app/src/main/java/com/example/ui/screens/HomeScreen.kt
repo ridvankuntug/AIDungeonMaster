@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreVert
@@ -47,6 +48,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -74,6 +76,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.AiProviderConfigState
 import com.example.data.ai.AiUsageSnapshot
 import com.example.data.local.CampaignWithCharacter
 import com.example.data.settings.ReaderAndAudioSettings
@@ -81,7 +84,6 @@ import com.example.domain.model.AmbientSoundscape
 import com.example.domain.model.ReadingFontStyle
 import com.example.domain.model.StoryTone
 import com.example.domain.model.UniverseType
-import com.example.ui.components.AiQuotaSheet
 import com.example.ui.components.FacetedD20Emblem
 import com.example.ui.components.SettingsSheet
 import com.example.ui.theme.CriticalGold
@@ -101,6 +103,7 @@ private enum class CampaignSortMode(val label: String) {
 fun HomeScreen(
     campaigns: List<CampaignWithCharacter>,
     aiUsage: AiUsageSnapshot = AiUsageSnapshot(),
+    aiProviderConfig: AiProviderConfigState = AiProviderConfigState(),
     isTestModeEnabled: Boolean = false,
     readerAndAudioSettings: ReaderAndAudioSettings = ReaderAndAudioSettings(),
     onToggleTestMode: (Boolean) -> Unit = {},
@@ -113,8 +116,7 @@ fun HomeScreen(
     onSetDiceSound: (Boolean) -> Unit = {},
     onSetAmbientSoundscape: (AmbientSoundscape) -> Unit = {},
     onSetAmbientVolume: (Float) -> Unit = {},
-    onRefreshAiUsage: () -> Unit = {},
-    onResetAiUsage: () -> Unit = {},
+    onOpenAiConfig: () -> Unit = {},
     onNewAdventure: () -> Unit,
     onOpenCampaign: (Long) -> Unit,
     onDeleteCampaign: (Long) -> Unit,
@@ -128,8 +130,8 @@ fun HomeScreen(
     var campaignToRename by remember { mutableStateOf<CampaignWithCharacter?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(CampaignSortMode.LAST_PLAYED) }
-    var showAiQuotaSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var bannerDismissed by remember { mutableStateOf(false) }
 
     val filteredCampaigns = remember(campaigns, searchQuery, sortMode) {
         val q = searchQuery.trim().lowercase()
@@ -200,32 +202,41 @@ fun HomeScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
+                    val isProviderReady = aiProviderConfig.isProviderReady()
                     NavigationDrawerItem(
                         label = {
                             Column {
-                                Text("AI Kullanım & Kota", style = MaterialTheme.typography.titleSmall)
+                                Text("AI Sağlayıcı, Model & Kota", style = MaterialTheme.typography.titleSmall)
+                                val drawerSummary = when {
+                                    aiUsage.quotaErrorsToday > 0 ->
+                                        "${aiProviderConfig.activeStatusSummary()} • ${aiUsage.quotaErrorsToday} uyarı"
+                                    else -> aiProviderConfig.activeStatusSummary()
+                                }
                                 Text(
-                                    text = if (aiUsage.quotaErrorsToday > 0) {
-                                        "Bugün ${aiUsage.quotaErrorsToday} uyarı"
-                                    } else {
-                                        "Bugün ${aiUsage.requestsToday} istek"
-                                    },
+                                    text = drawerSummary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (aiUsage.quotaErrorsToday > 0) VitalityCrimson else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = when {
+                                        aiUsage.quotaErrorsToday > 0 -> VitalityCrimson
+                                        !isProviderReady -> CriticalGold
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                         },
                         selected = false,
                         onClick = {
                             scope.launch { drawerState.close() }
-                            onRefreshAiUsage()
-                            showAiQuotaSheet = true
+                            onOpenAiConfig()
                         },
                         icon = {
                             Icon(
                                 Icons.Rounded.DataUsage,
                                 contentDescription = null,
-                                tint = if (aiUsage.quotaErrorsToday > 0) VitalityCrimson else MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = when {
+                                    aiUsage.quotaErrorsToday > 0 -> VitalityCrimson
+                                    !isProviderReady -> CriticalGold
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         },
                         modifier = Modifier.testTag("drawer_ai_quota_item")
@@ -375,7 +386,74 @@ fun HomeScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(26.dp))
+                    Spacer(modifier = Modifier.height(18.dp))
+
+                    if (!aiProviderConfig.isProviderReady() && !bannerDismissed) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = CriticalGold.copy(alpha = 0.11f),
+                            border = BorderStroke(1.dp, CriticalGold.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 14.dp)
+                                .testTag("byok_setup_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Key,
+                                        contentDescription = null,
+                                        tint = CriticalGold,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Kendi AI Anahtarını Bağla (BYOK)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = CriticalGold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { bannerDismissed = true },
+                                        modifier = Modifier.testTag("dismiss_byok_banner_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Uyarıyı gizle",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Oyun Yöneticisi için Google Gemini, OpenAI, Anthropic Claude veya OpenAI-Uyumlu (OpenRouter, Groq, Ollama) anahtarını cihazına kaydet ve modelini seç.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedButton(
+                                    onClick = onOpenAiConfig,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("open_byok_setup_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Key,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Anahtar & Model Seç", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+                    }
 
                     if (campaigns.isEmpty()) {
                         EmptyCampaignState(
@@ -534,6 +612,7 @@ fun HomeScreen(
             isTestModeEnabled = isTestModeEnabled,
             readerAndAudioSettings = readerAndAudioSettings,
             aiUsage = aiUsage,
+            aiProviderConfig = aiProviderConfig,
             onToggleTestMode = onToggleTestMode,
             onSetAutoRead = onSetAutoRead,
             onSetSpeechRate = onSetSpeechRate,
@@ -546,19 +625,9 @@ fun HomeScreen(
             onSetAmbientVolume = onSetAmbientVolume,
             onOpenAiQuota = {
                 showSettingsSheet = false
-                onRefreshAiUsage()
-                showAiQuotaSheet = true
+                onOpenAiConfig()
             },
             onDismiss = { showSettingsSheet = false }
-        )
-    }
-
-    if (showAiQuotaSheet) {
-        AiQuotaSheet(
-            usage = aiUsage,
-            onRefresh = onRefreshAiUsage,
-            onResetStats = onResetAiUsage,
-            onDismiss = { showAiQuotaSheet = false }
         )
     }
 }

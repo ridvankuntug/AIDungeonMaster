@@ -4,6 +4,9 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiFailureCategory
+import com.example.data.ai.AiProviderConfigState
+import com.example.data.ai.AiProviderType
 import com.example.data.ai.AiUsageSnapshot
 import com.example.data.ai.AiUsageTracker
 import com.example.data.ai.GameMasterAiService
@@ -38,8 +41,15 @@ enum class CreationMode {
 sealed interface CharacterGenState {
     data object Idle : CharacterGenState
     data class Loading(val label: String = "Karakter oluşturuluyor…") : CharacterGenState
-    data class Success(val message: String) : CharacterGenState
-    data class Error(val message: String) : CharacterGenState
+    data class Success(val message: String, val modelAttribution: String = "") : CharacterGenState
+    data class Error(val message: String, val isConfigError: Boolean = false) : CharacterGenState
+}
+
+sealed interface ModelFetchUiState {
+    data object Idle : ModelFetchUiState
+    data class Loading(val label: String = "Bağlantı test ediliyor ve modeller alınıyor…") : ModelFetchUiState
+    data class Success(val message: String) : ModelFetchUiState
+    data class Error(val message: String) : ModelFetchUiState
 }
 
 data class SetupWizardUiState(
@@ -84,6 +94,12 @@ class CampaignsAndSetupViewModel(
     val aiUsage: StateFlow<AiUsageSnapshot> =
         usageTracker?.usageFlow ?: MutableStateFlow(AiUsageSnapshot()).asStateFlow()
 
+    val aiProviderConfig: StateFlow<AiProviderConfigState> =
+        settingsManager?.aiProviderConfig ?: MutableStateFlow(AiProviderConfigState()).asStateFlow()
+
+    private val _modelFetchState = MutableStateFlow<ModelFetchUiState>(ModelFetchUiState.Idle)
+    val modelFetchState: StateFlow<ModelFetchUiState> = _modelFetchState.asStateFlow()
+
     val isTestModeEnabled: StateFlow<Boolean> =
         settingsManager?.isTestModeEnabled ?: MutableStateFlow(false).asStateFlow()
 
@@ -103,6 +119,90 @@ class CampaignsAndSetupViewModel(
     fun setDiceSoundEnabled(enabled: Boolean) = settingsManager?.setDiceSoundEnabled(enabled)
     fun setAmbientSoundscape(soundscape: AmbientSoundscape) = settingsManager?.setAmbientSoundscape(soundscape)
     fun setAmbientVolume(volume: Float) = settingsManager?.setAmbientVolume(volume)
+
+    fun selectAiProvider(provider: AiProviderType) {
+        settingsManager?.setActiveAiProvider(provider)
+        _modelFetchState.value = ModelFetchUiState.Idle
+    }
+
+    fun setCompatibleBaseUrl(url: String) {
+        settingsManager?.setCompatibleBaseUrl(url)
+    }
+
+    fun getStoredApiKey(provider: AiProviderType): String =
+        settingsManager?.getApiKey(provider).orEmpty()
+
+    fun saveApiKey(provider: AiProviderType, apiKey: String) {
+        settingsManager?.setApiKey(provider, apiKey)
+    }
+
+    fun clearApiKey(provider: AiProviderType) {
+        settingsManager?.clearApiKey(provider)
+        _modelFetchState.value = ModelFetchUiState.Idle
+    }
+
+    fun selectAiModel(provider: AiProviderType, modelId: String) {
+        settingsManager?.setSelectedModel(provider, modelId)
+    }
+
+    fun clearModelFetchState() {
+        _modelFetchState.value = ModelFetchUiState.Idle
+    }
+
+    fun testConnectionAndFetchModels(
+        provider: AiProviderType,
+        apiKeyInput: String,
+        compatibleBaseUrlInput: String
+    ) {
+        if (_modelFetchState.value is ModelFetchUiState.Loading) return
+        val cleanKey = apiKeyInput.trim()
+        val cleanUrl = compatibleBaseUrlInput.trim()
+
+        if (cleanKey.isNotBlank()) {
+            settingsManager?.setApiKey(provider, cleanKey)
+        }
+        if (provider.supportsCustomBaseUrl && cleanUrl.isNotBlank()) {
+            settingsManager?.setCompatibleBaseUrl(cleanUrl)
+        }
+
+        val effectiveKey = if (cleanKey.isNotBlank()) cleanKey else settingsManager?.getApiKey(provider).orEmpty()
+        val effectiveUrl = if (cleanUrl.isNotBlank()) cleanUrl else aiProviderConfig.value.compatibleBaseUrl
+
+        viewModelScope.launch {
+            _modelFetchState.value = ModelFetchUiState.Loading("${provider.displayName} doğrulanıyor ve modeller alınıyor…")
+            try {
+                val result = aiService.testConnectionAndFetchModels(
+                    provider = provider,
+                    apiKey = effectiveKey,
+                    compatibleBaseUrl = effectiveUrl
+                )
+                val statusMsg = when {
+                    result.models.isNotEmpty() -> {
+                        val chosen = aiProviderConfig.value.selectedModelFor(provider)
+                            .takeIf { cur -> cur.isNotBlank() && result.models.any { it.id == cur } }
+                            ?: result.recommendedModelId
+                            ?: result.models.first().id
+                        "${result.models.size} uygun model bulundu • Seçili: $chosen"
+                    }
+                    !result.infoMessage.isNullOrBlank() -> result.infoMessage
+                    else -> "Bağlantı doğrulandı."
+                }
+                settingsManager?.saveFetchedModels(
+                    provider = provider,
+                    models = result.models,
+                    autoSelectModelId = result.recommendedModelId,
+                    statusMessage = statusMsg
+                )
+                _modelFetchState.value = ModelFetchUiState.Success(statusMsg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to test/fetch models for ${provider.name}", e)
+                val diag = GameMasterAiService.diagnoseError(e, "Bağlantı kurulamadı veya modeller alınamadı.")
+                _modelFetchState.value = ModelFetchUiState.Error("${diag.title}: ${diag.message}")
+            }
+        }
+    }
 
     fun refreshAiUsage() {
         usageTracker?.refresh()
@@ -188,7 +288,7 @@ class CampaignsAndSetupViewModel(
                 it.copy(genState = CharacterGenState.Loading("Karakter oluşturuluyor…"), validationError = null)
             }
             try {
-                val generated = aiService.generateCharacterFromPrompt(
+                val result = aiService.generateCharacterFromPrompt(
                     universe = state.selectedUniverse,
                     customUniverseDesc = state.customUniverseDesc,
                     storyTone = state.selectedTone,
@@ -197,13 +297,15 @@ class CampaignsAndSetupViewModel(
                         _wizardState.update { it.copy(genState = CharacterGenState.Loading(statusMsg)) }
                     }
                 )
+                val generated = result.draft
                 _wizardState.update {
                     it.copy(
                         draft = generated,
                         hasGeneratedFromPrompt = true,
                         abilitiesTextInput = generated.abilities.joinToString(", "),
                         genState = CharacterGenState.Success(
-                            "${generated.name} (${generated.race} · Sv.${generated.level} ${generated.characterClass}) oluşturuldu!"
+                            message = "${generated.name} (${generated.race} · Sv.${generated.level} ${generated.characterClass}) oluşturuldu!",
+                            modelAttribution = "${result.providerLabel} · ${result.modelUsed}"
                         )
                     )
                 }
@@ -211,7 +313,12 @@ class CampaignsAndSetupViewModel(
                 Log.e(TAG, "Character generation timed out", e)
                 val diag = GameMasterAiService.diagnoseError(e, "Karakter oluşturma zaman aşımına uğradı.")
                 _wizardState.update {
-                    it.copy(genState = CharacterGenState.Error("${diag.title}: ${diag.message}"))
+                    it.copy(
+                        genState = CharacterGenState.Error(
+                            "${diag.title}: ${diag.message}",
+                            isConfigError = diag.category == AiFailureCategory.CONFIG
+                        )
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -219,7 +326,12 @@ class CampaignsAndSetupViewModel(
                 Log.e(TAG, "Character generation failed", e)
                 val diag = GameMasterAiService.diagnoseError(e, "Karakter oluşturulurken bir hata oluştu.")
                 _wizardState.update {
-                    it.copy(genState = CharacterGenState.Error("${diag.title}: ${diag.message}"))
+                    it.copy(
+                        genState = CharacterGenState.Error(
+                            "${diag.title}: ${diag.message}",
+                            isConfigError = diag.category == AiFailureCategory.CONFIG
+                        )
+                    )
                 }
             }
         }

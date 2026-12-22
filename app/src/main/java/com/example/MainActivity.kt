@@ -12,13 +12,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.core.configureAppCheck
 import com.example.data.ai.AiUsageTracker
 import com.example.data.ai.GameMasterAiService
 import com.example.data.local.KadimZarDatabase
 import com.example.data.repository.CampaignRepository
 import com.example.data.settings.AppSettingsManager
 import com.example.domain.model.UniverseType
+import com.example.ui.components.AiQuotaSheet
 import com.example.ui.screens.GameTableScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.SetupWizardScreen
@@ -38,9 +38,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure App Check with launch intent BEFORE Compose UI, ViewModels, or Firebase calls
-        configureAppCheck(this, intent)
-
         enableEdgeToEdge()
 
         val database = KadimZarDatabase.getInstance(applicationContext)
@@ -53,7 +50,10 @@ class MainActivity : ComponentActivity() {
         )
         val usageTracker = AiUsageTracker(applicationContext)
         val settingsManager = AppSettingsManager(applicationContext)
-        val aiService = GameMasterAiService(usageTracker)
+        val aiService = GameMasterAiService(
+            settingsManager = settingsManager,
+            usageTracker = usageTracker
+        )
 
         setContent {
             KadimZarApp(
@@ -78,11 +78,20 @@ private fun KadimZarApp(
     )
     val campaigns by hubViewModel.campaigns.collectAsStateWithLifecycle()
     val aiUsage by hubViewModel.aiUsage.collectAsStateWithLifecycle()
+    val aiProviderConfig by hubViewModel.aiProviderConfig.collectAsStateWithLifecycle()
+    val modelFetchState by hubViewModel.modelFetchState.collectAsStateWithLifecycle()
     val isTestModeEnabled by hubViewModel.isTestModeEnabled.collectAsStateWithLifecycle()
     val readerAndAudioSettings by hubViewModel.readerAndAudioSettings.collectAsStateWithLifecycle()
     val wizardState by hubViewModel.wizardState.collectAsStateWithLifecycle()
 
     var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.Home) }
+    var showAiConfigSheet by remember { mutableStateOf(false) }
+
+    val openAiConfigSheet: () -> Unit = {
+        hubViewModel.refreshAiUsage()
+        hubViewModel.clearModelFetchState()
+        showAiConfigSheet = true
+    }
 
     val (accentColor, secondaryColor) = when (val route = currentRoute) {
         AppRoute.Home -> BrassGold to DarkFantasySecondary
@@ -108,6 +117,7 @@ private fun KadimZarApp(
                     HomeScreen(
                         campaigns = campaigns,
                         aiUsage = aiUsage,
+                        aiProviderConfig = aiProviderConfig,
                         isTestModeEnabled = isTestModeEnabled,
                         readerAndAudioSettings = readerAndAudioSettings,
                         onToggleTestMode = hubViewModel::setTestModeEnabled,
@@ -120,8 +130,7 @@ private fun KadimZarApp(
                         onSetDiceSound = hubViewModel::setDiceSoundEnabled,
                         onSetAmbientSoundscape = hubViewModel::setAmbientSoundscape,
                         onSetAmbientVolume = hubViewModel::setAmbientVolume,
-                        onRefreshAiUsage = hubViewModel::refreshAiUsage,
-                        onResetAiUsage = hubViewModel::resetAiUsage,
+                        onOpenAiConfig = openAiConfigSheet,
                         onNewAdventure = {
                             hubViewModel.resetWizard()
                             currentRoute = AppRoute.SetupWizard
@@ -169,7 +178,8 @@ private fun KadimZarApp(
                             hubViewModel.createCampaignAndLaunch { newId ->
                                 currentRoute = AppRoute.GameTable(newId)
                             }
-                        }
+                        },
+                        onOpenAiConfig = openAiConfigSheet
                     )
                 }
 
@@ -189,10 +199,29 @@ private fun KadimZarApp(
                         onBackHome = { currentRoute = AppRoute.Home },
                         onOpenBranchedCampaign = { branchedId ->
                             currentRoute = AppRoute.GameTable(branchedId)
-                        }
+                        },
+                        onOpenAiConfig = openAiConfigSheet
                     )
                 }
             }
+        }
+
+        if (showAiConfigSheet) {
+            AiQuotaSheet(
+                usage = aiUsage,
+                providerConfig = aiProviderConfig,
+                modelFetchState = modelFetchState,
+                readStoredApiKey = hubViewModel::getStoredApiKey,
+                onSelectProvider = hubViewModel::selectAiProvider,
+                onUpdateCompatibleBaseUrl = hubViewModel::setCompatibleBaseUrl,
+                onSaveApiKey = hubViewModel::saveApiKey,
+                onClearApiKey = hubViewModel::clearApiKey,
+                onSelectModel = hubViewModel::selectAiModel,
+                onTestAndFetchModels = hubViewModel::testConnectionAndFetchModels,
+                onRefresh = hubViewModel::refreshAiUsage,
+                onResetStats = hubViewModel::resetAiUsage,
+                onDismiss = { showAiConfigSheet = false }
+            )
         }
     }
 }

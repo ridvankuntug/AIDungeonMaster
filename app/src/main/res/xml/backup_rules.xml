@@ -2,5 +2,5 @@
 <full-backup-content>
     <include domain="database" path="." />
     <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="kadim_zar_byok_secrets.xml" />
 </full-backup-content>
-

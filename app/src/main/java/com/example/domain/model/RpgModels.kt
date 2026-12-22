@@ -186,7 +186,9 @@ data class GmTurnResponse(
     val journalUpdate: JournalState? = null,
     val combatUpdate: CombatState? = null,
     val roomPremiseUpdate: String? = null,
-    val dmSecretNotesUpdate: String? = null
+    val dmSecretNotesUpdate: String? = null,
+    val aiProviderLabel: String? = null,
+    val aiModelUsed: String? = null
 )
 
 data class CharacterSheetDraft(
@@ -207,4 +209,10 @@ data class CharacterSheetDraft(
         charisma = 12
     ),
     val startingItems: List<InventoryDeltaItem> = emptyList()
+)
+
+data class CharacterGenerationResult(
+    val draft: CharacterSheetDraft,
+    val providerLabel: String,
+    val modelUsed: String
 )

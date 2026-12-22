@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.Button
@@ -95,7 +96,8 @@ fun SetupWizardScreen(
     onToggleStatMethod: (Boolean) -> Unit,
     onAdjustStat: (AbilityStat, Int) -> Unit,
     onRollStats4d6: () -> Unit,
-    onCreateCampaign: () -> Unit
+    onCreateCampaign: () -> Unit,
+    onOpenAiConfig: () -> Unit = {}
 ) {
     BackHandler {
         if (state.currentStep == 0) onBackHome() else onPrevStep()
@@ -242,7 +244,8 @@ fun SetupWizardScreen(
                         onUpdateAbilitiesText = onUpdateAbilitiesText,
                         onToggleStatMethod = onToggleStatMethod,
                         onAdjustStat = onAdjustStat,
-                        onRollStats4d6 = onRollStats4d6
+                        onRollStats4d6 = onRollStats4d6,
+                        onOpenAiConfig = onOpenAiConfig
                     )
                     else -> StepSummaryReview(state = state)
                 }
@@ -373,7 +376,8 @@ private fun StepCharacterBuilder(
     onUpdateAbilitiesText: (String) -> Unit,
     onToggleStatMethod: (Boolean) -> Unit,
     onAdjustStat: (AbilityStat, Int) -> Unit,
-    onRollStats4d6: () -> Unit
+    onRollStats4d6: () -> Unit,
+    onOpenAiConfig: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -475,12 +479,30 @@ private fun StepCharacterBuilder(
                         color = MaterialTheme.colorScheme.errorContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = gs.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(14.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = gs.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            if (gs.isConfigError) {
+                                OutlinedButton(
+                                    onClick = onOpenAiConfig,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("wizard_open_ai_config_button")
+                                ) {
+                                    Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("AI Sağlayıcı & Anahtar Ayarla", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
                     }
                 }
                 is CharacterGenState.Success -> {
@@ -490,12 +512,35 @@ private fun StepCharacterBuilder(
                         border = BorderStroke(1.dp, ExperienceEmerald.copy(alpha = 0.55f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = gs.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ExperienceEmerald,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = gs.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ExperienceEmerald
+                            )
+                            if (gs.modelAttribution.isNotBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.testTag("wizard_model_attribution")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = "Yanıtlayan: ${gs.modelAttribution}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 else -> {}

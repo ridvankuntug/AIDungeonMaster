@@ -21,9 +21,8 @@ data class AiUsageSnapshot(
     val outputTokensToday: Long = 0L,
     val tokensThisMonth: Long = 0L,
     val tokensTotal: Long = 0L,
-    val primaryCallsToday: Int = 0,
-    val fallbackCallsToday: Int = 0,
     val quotaErrorsToday: Int = 0,
+    val lastProviderUsed: String = "",
     val lastModelUsed: String = "",
     val lastRequestTimeMs: Long = 0L,
     val lastQuotaErrorTimeMs: Long = 0L,
@@ -49,8 +48,8 @@ class AiUsageTracker(context: Context) {
     }
 
     fun recordSuccess(
+        providerName: String,
         modelName: String,
-        usedFallback: Boolean,
         promptTokens: Int?,
         outputTokens: Int?,
         totalTokens: Int?
@@ -80,10 +79,7 @@ class AiUsageTracker(context: Context) {
                 .putLong(KEY_OUTPUT_TOK_TODAY, prefs.getLong(KEY_OUTPUT_TOK_TODAY, 0L) + safeOutput)
                 .putLong(KEY_TOK_MONTH, prefs.getLong(KEY_TOK_MONTH, 0L) + safeTotal)
                 .putLong(KEY_TOK_TOTAL, prefs.getLong(KEY_TOK_TOTAL, 0L) + safeTotal)
-                .putInt(
-                    if (usedFallback) KEY_FALLBACK_TODAY else KEY_PRIMARY_TODAY,
-                    prefs.getInt(if (usedFallback) KEY_FALLBACK_TODAY else KEY_PRIMARY_TODAY, 0) + 1
-                )
+                .putString(KEY_LAST_PROVIDER, providerName)
                 .putString(KEY_LAST_MODEL, modelName)
                 .putLong(KEY_LAST_REQ_MS, now)
                 .putString(KEY_MINUTE_TIMESTAMPS, prevTimestamps.joinToString(","))
@@ -125,7 +121,6 @@ class AiUsageTracker(context: Context) {
         val savedDay = prefs.getString(KEY_TODAY, null)
         val savedMonth = prefs.getString(KEY_MONTH, null)
         val editor = prefs.edit()
-        var changed = false
 
         if (savedDay != currentDay) {
             editor.putString(KEY_TODAY, currentDay)
@@ -133,22 +128,18 @@ class AiUsageTracker(context: Context) {
                 .putLong(KEY_TOK_TODAY, 0L)
                 .putLong(KEY_PROMPT_TOK_TODAY, 0L)
                 .putLong(KEY_OUTPUT_TOK_TODAY, 0L)
-                .putInt(KEY_PRIMARY_TODAY, 0)
-                .putInt(KEY_FALLBACK_TODAY, 0)
                 .putInt(KEY_QUOTA_ERR_TODAY, 0)
                 .putString(KEY_LAST_QUOTA_ERR_MSG, "")
                 .putLong(KEY_LAST_QUOTA_ERR_MS, 0L)
-            changed = true
         }
         if (savedMonth != currentMonth) {
             editor.putString(KEY_MONTH, currentMonth)
                 .putInt(KEY_REQ_MONTH, 0)
                 .putLong(KEY_TOK_MONTH, 0L)
-            changed = true
         }
         val pruned = readMinuteTimestampsLocked(now)
         editor.putString(KEY_MINUTE_TIMESTAMPS, pruned.joinToString(","))
-        if (changed) editor.apply() else editor.apply()
+        editor.apply()
     }
 
     private fun readMinuteTimestampsLocked(now: Long): MutableList<Long> {
@@ -175,9 +166,8 @@ class AiUsageTracker(context: Context) {
             outputTokensToday = prefs.getLong(KEY_OUTPUT_TOK_TODAY, 0L),
             tokensThisMonth = prefs.getLong(KEY_TOK_MONTH, 0L),
             tokensTotal = prefs.getLong(KEY_TOK_TOTAL, 0L),
-            primaryCallsToday = prefs.getInt(KEY_PRIMARY_TODAY, 0),
-            fallbackCallsToday = prefs.getInt(KEY_FALLBACK_TODAY, 0),
             quotaErrorsToday = prefs.getInt(KEY_QUOTA_ERR_TODAY, 0),
+            lastProviderUsed = prefs.getString(KEY_LAST_PROVIDER, "").orEmpty(),
             lastModelUsed = prefs.getString(KEY_LAST_MODEL, "").orEmpty(),
             lastRequestTimeMs = prefs.getLong(KEY_LAST_REQ_MS, 0L),
             lastQuotaErrorTimeMs = prefs.getLong(KEY_LAST_QUOTA_ERR_MS, 0L),
@@ -206,9 +196,8 @@ class AiUsageTracker(context: Context) {
         const val KEY_OUTPUT_TOK_TODAY = "output_tok_today"
         const val KEY_TOK_MONTH = "tok_month"
         const val KEY_TOK_TOTAL = "tok_total"
-        const val KEY_PRIMARY_TODAY = "primary_today"
-        const val KEY_FALLBACK_TODAY = "fallback_today"
         const val KEY_QUOTA_ERR_TODAY = "quota_err_today"
+        const val KEY_LAST_PROVIDER = "last_provider"
         const val KEY_LAST_MODEL = "last_model"
         const val KEY_LAST_REQ_MS = "last_req_ms"
         const val KEY_LAST_QUOTA_ERR_MS = "last_quota_err_ms"
