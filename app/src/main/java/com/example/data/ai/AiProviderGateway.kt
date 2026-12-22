@@ -121,10 +121,16 @@ class AiProviderGateway(
                     (0 until mArr.length()).map { mArr.optString(it) }
                 }.orEmpty()
                 if ("generateContent" !in methods) continue
-                if (!isSuitableGeminiChatModel(id)) continue
                 val displayName = obj.optString("displayName", id).ifBlank { id }
+                val description = obj.optString("description", "").trim()
+                if (!isSuitableGeminiChatModel(id, displayName, description)) continue
+                val isDeprecated = isDeprecatedModelHint(id, description)
                 val version = obj.optString("version", "").trim()
-                val subtitle = if (version.isNotBlank()) "v$version · generateContent" else "generateContent"
+                val subtitle = buildString {
+                    if (isDeprecated) append("Eski / Kullanımdan kalkabilir · ")
+                    if (version.isNotBlank()) append("v$version · ")
+                    append("generateContent")
+                }
                 collected.add(AiModelOption(id = id, displayName = displayName, subtitle = subtitle))
             }
             pageToken = root.optString("nextPageToken", "").takeIf { it.isNotBlank() }
@@ -132,7 +138,10 @@ class AiProviderGateway(
         } while (pageToken != null && page < 5)
 
         val unique = collected.distinctBy { it.id }
-            .sortedWith(compareByDescending<AiModelOption> { geminiScore(it.id) }.thenBy { it.id })
+            .sortedWith(
+                compareByDescending<AiModelOption> { geminiScore(it.id, it.subtitle) }
+                    .thenBy { it.id }
+            )
         val recommendedId = pickRecommendedGeminiModel(unique)
         val marked = unique.map { it.copy(isRecommended = it.id == recommendedId) }
         return AiModelFetchResult(
@@ -252,8 +261,10 @@ class AiProviderGateway(
         for (i in 0 until dataArr.length()) {
             val obj = dataArr.optJSONObject(i) ?: continue
             val id = obj.optString("id", obj.optString("name", "")).trim()
-            if (id.isBlank() || !isSuitableCompatibleModel(id)) continue
+            if (id.isBlank()) continue
             val name = obj.optString("name", id).ifBlank { id }
+            val description = obj.optString("description", "").trim()
+            if (!isSuitableCompatibleModel(id, name, description)) continue
             val ownedBy = obj.optString("owned_by", "").trim()
             list.add(
                 AiModelOption(
@@ -688,22 +699,51 @@ class AiProviderGateway(
         private const val ANTHROPIC_VERSION = "2023-06-01"
 
         private val GEMINI_EXCLUDED_FRAGMENTS = listOf(
-            "embedding", "aqa", "imagen", "veo", "tts", "robotics",
-            "computer-use", "native-audio", "live", "bisect", "learnlm"
+            "embedding", "embed", "aqa", "imagen", "image", "banana", "veo",
+            "tts", "speech", "audio", "music", "lyria", "robotics",
+            "computer-use", "native-audio", "live", "bisect", "learnlm",
+            "deep-research", "medlm", "moderation", "video"
+        )
+        private val NON_TEXT_META_FRAGMENTS = listOf(
+            "nano banana", "image generation", "image editing", "generate images",
+            "text-to-image", "video generation", "music generation",
+            "audio generation", "speech generation", "text-to-speech"
+        )
+        private val DEPRECATED_DESC_FRAGMENTS = listOf(
+            "deprecated", "no longer available", "shut down", "shutdown", "retired"
+        )
+        private val KNOWN_DEPRECATED_GEMINI_IDS = setOf(
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-1.5-flash",
+            "gemini-1.5-pro"
         )
         private val OPENAI_EXCLUDED_FRAGMENTS = listOf(
             "whisper", "tts", "dall-e", "embedding", "moderation", "babbage",
             "davinci", "realtime", "audio", "transcribe", "sora", "image",
-            "search", "instruct", "codex"
+            "banana", "video", "search", "instruct", "codex"
         )
         private val COMPATIBLE_EXCLUDED_FRAGMENTS = listOf(
-            "whisper", "tts", "dall-e", "embedding", "embed", "moderation", "rerank"
+            "whisper", "tts", "dall-e", "embedding", "embed", "moderation",
+            "rerank", "image", "imagen", "banana", "veo", "flux",
+            "stable-diffusion", "sdxl", "midjourney", "ideogram", "recraft",
+            "sora", "kling", "runway", "pika", "video", "music", "suno",
+            "udio", "transcribe", "speech", "audio"
         )
+        private val VERSION_REGEX = Regex("""(\d+)(?:[.\-](\d+))?""")
 
-        fun isSuitableGeminiChatModel(modelId: String): Boolean {
-            val low = modelId.lowercase()
-            if (!low.startsWith("gemini")) return false
-            return GEMINI_EXCLUDED_FRAGMENTS.none { it in low }
+        fun isSuitableGeminiChatModel(
+            modelId: String,
+            displayName: String = "",
+            description: String = ""
+        ): Boolean {
+            val lowId = modelId.lowercase()
+            if (!lowId.startsWith("gemini")) return false
+            if (GEMINI_EXCLUDED_FRAGMENTS.any { it in lowId }) return false
+            val meta = "${displayName.lowercase()} ${description.lowercase()}"
+            if (NON_TEXT_META_FRAGMENTS.any { it in meta }) return false
+            if ("banana" in meta) return false
+            return true
         }
 
         fun isSuitableOpenAiChatModel(modelId: String): Boolean {
@@ -712,74 +752,117 @@ class AiProviderGateway(
                 low.startsWith("o1") ||
                 low.startsWith("o3") ||
                 low.startsWith("o4") ||
+                low.startsWith("o5") ||
                 low.startsWith("chatgpt-")
             if (!isChatPrefix) return false
             return OPENAI_EXCLUDED_FRAGMENTS.none { it in low }
         }
 
-        fun isSuitableCompatibleModel(modelId: String): Boolean {
-            val low = modelId.lowercase()
-            return COMPATIBLE_EXCLUDED_FRAGMENTS.none { it in low }
+        fun isSuitableCompatibleModel(
+            modelId: String,
+            displayName: String = "",
+            description: String = ""
+        ): Boolean {
+            val lowId = modelId.lowercase()
+            if (COMPATIBLE_EXCLUDED_FRAGMENTS.any { it in lowId }) return false
+            val meta = "${displayName.lowercase()} ${description.lowercase()}"
+            if (NON_TEXT_META_FRAGMENTS.any { it in meta }) return false
+            if ("banana" in meta) return false
+            return true
         }
 
-        private fun geminiScore(id: String): Int {
+        private fun isDeprecatedModelHint(modelId: String, description: String): Boolean {
+            val lowId = modelId.lowercase()
+            if (lowId in KNOWN_DEPRECATED_GEMINI_IDS) return true
+            val lowDesc = description.lowercase()
+            return DEPRECATED_DESC_FRAGMENTS.any { it in lowDesc }
+        }
+
+        private fun extractVersion(id: String): Double {
+            val match = VERSION_REGEX.find(id) ?: return 0.0
+            val major = match.groupValues[1].toIntOrNull() ?: return 0.0
+            val minorStr = match.groupValues.getOrNull(2).orEmpty()
+            // Ignore date-like suffixes such as 2025 or 0514
+            if (minorStr.length >= 3) return major.toDouble()
+            val minor = minorStr.toIntOrNull() ?: 0
+            return major + (minor / 10.0)
+        }
+
+        private fun geminiScore(id: String, subtitle: String = ""): Int {
             val low = id.lowercase()
-            var score = 0
-            if ("2.5-flash" in low && "lite" !in low && "preview" !in low) score += 100
-            else if ("2.5-flash" in low) score += 90
-            else if ("2.5-pro" in low) score += 85
-            else if ("2.0-flash" in low) score += 75
-            else if ("flash" in low) score += 60
-            else if ("pro" in low) score += 50
-            if ("exp" in low) score -= 15
-            if ("lite" in low) score -= 5
+            val version = extractVersion(low.removePrefix("gemini-"))
+            var score = (version * 30).toInt()
+            score += when {
+                "flash-lite" in low -> 24
+                "flash" in low -> 30
+                "pro" in low -> 18
+                else -> 5
+            }
+            if ("preview" in low) score -= 12
+            if ("exp" in low) score -= 20
+            if (Regex("""-\d{3}$""").containsMatchIn(low) || Regex("""-\d{2}-\d{4}$""").containsMatchIn(low)) {
+                score -= 6
+            }
+            if (low in KNOWN_DEPRECATED_GEMINI_IDS || "kullanımdan" in subtitle.lowercase()) {
+                score -= 120
+            }
             return score
         }
 
         private fun openAiScore(id: String): Int {
             val low = id.lowercase()
-            return when {
-                low == "gpt-4.1-mini" -> 100
-                low == "gpt-4o-mini" -> 95
-                low == "gpt-4.1" -> 90
-                low == "gpt-4o" -> 85
-                low.startsWith("gpt-5") -> 82
-                low.startsWith("gpt-4.1") -> 78
-                low.startsWith("gpt-4o") -> 72
-                low.startsWith("o4-mini") -> 65
-                low.startsWith("o3") -> 60
-                else -> 40
+            val isSnapshot = Regex("""-\d{4}-\d{2}-\d{2}$""").containsMatchIn(low)
+            val version = when {
+                low.startsWith("gpt-") -> extractVersion(low.removePrefix("gpt-"))
+                low.startsWith("o") -> extractVersion(low.drop(1))
+                else -> 0.0
             }
+            var score = (version * 20).toInt()
+            score += when {
+                low.startsWith("gpt-") && "mini" in low -> 26
+                low.startsWith("gpt-") && "nano" in low -> 12
+                low.startsWith("gpt-") -> 20
+                low.startsWith("o") && "mini" in low -> 14
+                low.startsWith("o") -> 10
+                else -> 0
+            }
+            if (low.startsWith("chatgpt-")) score -= 10
+            if (isSnapshot) score -= 8
+            if ("preview" in low) score -= 10
+            return score
         }
 
         private fun anthropicScore(id: String): Int {
             val low = id.lowercase()
-            return when {
-                "sonnet-4" in low -> 100
-                "3-7-sonnet" in low -> 92
-                "3-5-sonnet" in low -> 88
-                "3-5-haiku" in low -> 82
-                "sonnet" in low -> 75
-                "haiku" in low -> 65
-                "opus" in low -> 60
-                else -> 40
+            val ver = extractVersion(low.removePrefix("claude-"))
+            var score = (ver * 20).toInt()
+            score += when {
+                "sonnet" in low -> 30
+                "haiku" in low -> 20
+                "opus" in low -> 15
+                else -> 0
             }
+            return score
         }
 
         private fun compatibleScore(id: String): Int {
             val low = id.lowercase()
             return when {
-                "gemini-2.5-flash" in low -> 95
-                "gpt-4.1-mini" in low || "gpt-4o-mini" in low -> 90
-                "claude-sonnet" in low || "claude-3.5-sonnet" in low -> 85
-                "llama-3.3" in low || "llama-3.1" in low || "qwen2.5" in low || "qwen3" in low -> 75
-                "deepseek" in low -> 70
+                "gemini" in low && "flash" in low && low.substringAfter("gemini-").let(::extractVersion) >= 3.0 -> 100
+                "gemini-2.5-flash-lite" in low -> 92
+                "gpt-5" in low && "mini" in low -> 95
+                "gpt-4.1-mini" in low || "gpt-4o-mini" in low -> 88
+                "claude-sonnet" in low -> 86
+                "llama-4" in low || "llama-3.3" in low || "qwen3" in low || "qwen2.5" in low -> 76
+                "deepseek" in low -> 72
+                "gemini-2.5-flash" in low -> 55
                 else -> 40
             }
         }
 
         private fun pickRecommendedGeminiModel(models: List<AiModelOption>): String? =
-            models.firstOrNull()?.id
+            models.firstOrNull { "kullanımdan" !in it.subtitle.lowercase() }?.id
+                ?: models.firstOrNull()?.id
 
         private fun pickRecommendedOpenAiModel(models: List<AiModelOption>): String? =
             models.firstOrNull()?.id

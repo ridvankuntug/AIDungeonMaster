@@ -65,7 +65,10 @@ data class AiProviderConfigState(
     val selectedModelByProvider: Map<AiProviderType, String> = emptyMap(),
     val fetchedModelsByProvider: Map<AiProviderType, List<AiModelOption>> = emptyMap(),
     val configuredKeyMaskByProvider: Map<AiProviderType, String> = emptyMap(),
-    val lastTestedStatusByProvider: Map<AiProviderType, String> = emptyMap()
+    val lastTestedStatusByProvider: Map<AiProviderType, String> = emptyMap(),
+    val fallbackEnabled: Boolean = false,
+    val fallbackProvider: AiProviderType? = null,
+    val fallbackModelId: String = ""
 ) {
     fun selectedModelFor(provider: AiProviderType = activeProvider): String =
         selectedModelByProvider[provider].orEmpty().trim()
@@ -86,6 +89,21 @@ data class AiProviderConfigState(
         return hasModel && hasKey && hasUrl
     }
 
+    fun effectiveFallbackProvider(): AiProviderType = fallbackProvider ?: activeProvider
+
+    fun isSameAsPrimary(provider: AiProviderType, modelId: String): Boolean =
+        provider == activeProvider && modelId.trim().equals(selectedModelFor(activeProvider), ignoreCase = true)
+
+    fun isFallbackReady(): Boolean {
+        if (!fallbackEnabled) return false
+        val targetProvider = effectiveFallbackProvider()
+        val targetModel = fallbackModelId.trim()
+        if (targetModel.isBlank()) return false
+        if (targetProvider.requiresApiKey && !hasApiKeyFor(targetProvider)) return false
+        if (targetProvider.supportsCustomBaseUrl && compatibleBaseUrl.trim().isBlank()) return false
+        return !isSameAsPrimary(targetProvider, targetModel)
+    }
+
     fun activeStatusSummary(): String {
         val model = selectedModelFor(activeProvider)
         return when {
@@ -95,6 +113,22 @@ data class AiProviderConfigState(
                 "${activeProvider.shortLabel} · Model seçilmedi"
             else ->
                 "${activeProvider.shortLabel} · $model"
+        }
+    }
+
+    fun fallbackStatusSummary(): String {
+        if (!fallbackEnabled) return "Kapalı"
+        val targetProvider = effectiveFallbackProvider()
+        val targetModel = fallbackModelId.trim()
+        return when {
+            targetProvider.requiresApiKey && !hasApiKeyFor(targetProvider) ->
+                "${targetProvider.shortLabel} · Anahtar gerekli"
+            targetModel.isBlank() ->
+                "${targetProvider.shortLabel} · Model seçilmedi"
+            isSameAsPrimary(targetProvider, targetModel) ->
+                "Ana modelle aynı (farklı seçin)"
+            else ->
+                "${targetProvider.shortLabel} · $targetModel"
         }
     }
 }
@@ -113,7 +147,8 @@ data class AiCompletionResult(
     val actualModelUsed: String,
     val promptTokens: Int?,
     val outputTokens: Int?,
-    val totalTokens: Int?
+    val totalTokens: Int?,
+    val usedFallback: Boolean = false
 )
 
 enum class AiFailureCategory(val badgeLabel: String) {

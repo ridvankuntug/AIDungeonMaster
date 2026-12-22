@@ -139,7 +139,15 @@ class GameMasterAiService(
         compatibleBaseUrl = compatibleBaseUrl
     )
 
-    private fun resolveActiveConfig(): Triple<AiProviderType, String, Pair<String, String>> {
+    private data class ResolvedAiTarget(
+        val provider: AiProviderType,
+        val apiKey: String,
+        val modelId: String,
+        val baseUrl: String,
+        val isFallback: Boolean
+    )
+
+    private fun resolveTargets(): List<ResolvedAiTarget> {
         val config = settingsManager.aiProviderConfig.value
         val provider = config.activeProvider
         val apiKey = settingsManager.getApiKey(provider).trim()
@@ -161,7 +169,33 @@ class GameMasterAiService(
                 "${provider.displayName} için henüz bir model seçilmedi. 'AI Sağlayıcı, Model & Kota' ekranından 'Test Et / Modelleri Getir' ile model seç."
             )
         }
-        return Triple(provider, apiKey, modelId to baseUrl)
+
+        val targets = mutableListOf(
+            ResolvedAiTarget(
+                provider = provider,
+                apiKey = apiKey,
+                modelId = modelId,
+                baseUrl = baseUrl,
+                isFallback = false
+            )
+        )
+
+        if (config.isFallbackReady()) {
+            val fbProvider = config.effectiveFallbackProvider()
+            val fbKey = settingsManager.getApiKey(fbProvider).trim()
+            val fbModel = config.fallbackModelId.trim()
+            val fbBaseUrl = config.compatibleBaseUrl.trim()
+            targets.add(
+                ResolvedAiTarget(
+                    provider = fbProvider,
+                    apiKey = fbKey,
+                    modelId = fbModel,
+                    baseUrl = fbBaseUrl,
+                    isFallback = true
+                )
+            )
+        }
+        return targets
     }
 
     private suspend fun executeWithRetries(
@@ -170,64 +204,90 @@ class GameMasterAiService(
         schemaSpec: AiSchemaSpec,
         onStatusUpdate: ((String) -> Unit)? = null
     ): AiCompletionResult {
-        val (provider, apiKey, modelAndUrl) = resolveActiveConfig()
-        val (modelId, baseUrl) = modelAndUrl
+        val targets = resolveTargets()
+        val hasFallback = targets.size > 1
         var lastError: Exception? = null
 
-        for (attempt in 1..MAX_AI_ATTEMPTS) {
-            currentCoroutineContext().ensureActive()
-            if (attempt > 1) {
-                val backoffMs = if (attempt == 2) 1_100L else 2_200L
-                onStatusUpdate?.invoke("${provider.shortLabel} ($modelId) yanıt vermedi, tekrar deneniyor… ($attempt/$MAX_AI_ATTEMPTS)")
-                delay(backoffMs)
-                currentCoroutineContext().ensureActive()
+        for ((targetIndex, target) in targets.withIndex()) {
+            val isLastTarget = targetIndex == targets.lastIndex
+            val maxAttemptsForTarget = if (!isLastTarget) 2 else MAX_AI_ATTEMPTS
+
+            if (target.isFallback) {
+                onStatusUpdate?.invoke("Yedek modele geçiliyor: ${target.provider.shortLabel} (${target.modelId})…")
             }
 
-            try {
-                val result = withTimeout(AI_REQUEST_TIMEOUT_MS) {
-                    gateway.generateStructuredJson(
-                        provider = provider,
-                        apiKey = apiKey,
-                        compatibleBaseUrl = baseUrl,
-                        modelId = modelId,
-                        systemInstruction = systemInstruction,
-                        userPrompt = userPrompt,
-                        schemaSpec = schemaSpec,
-                        timeoutMs = AI_REQUEST_TIMEOUT_MS.toInt()
-                    )
-                }
-                usageTracker?.recordSuccess(
-                    providerName = provider.shortLabel,
-                    modelName = result.actualModelUsed.ifBlank { result.requestedModel },
-                    promptTokens = result.promptTokens,
-                    outputTokens = result.outputTokens,
-                    totalTokens = result.totalTokens
-                )
-                return result
-            } catch (e: TimeoutCancellationException) {
+            for (attempt in 1..maxAttemptsForTarget) {
                 currentCoroutineContext().ensureActive()
-                Log.w(TAG, "AI attempt $attempt/$MAX_AI_ATTEMPTS (${provider.shortLabel}:$modelId) timed out", e)
-                lastError = e
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (isQuotaLikeError(e)) {
-                    usageTracker?.recordQuotaError(e.localizedMessage ?: "Kota veya hız sınırı aşıldı")
+                if (attempt > 1) {
+                    val backoffMs = if (attempt == 2) 1_100L else 2_200L
+                    val roleLabel = if (target.isFallback) "${target.provider.shortLabel} (Yedek)" else target.provider.shortLabel
+                    onStatusUpdate?.invoke("$roleLabel (${target.modelId}) yanıt vermedi, tekrar deneniyor… ($attempt/$maxAttemptsForTarget)")
+                    delay(backoffMs)
+                    currentCoroutineContext().ensureActive()
                 }
-                if (isNonTransientConfigError(e)) {
+
+                try {
+                    val result = withTimeout(AI_REQUEST_TIMEOUT_MS) {
+                        gateway.generateStructuredJson(
+                            provider = target.provider,
+                            apiKey = target.apiKey,
+                            compatibleBaseUrl = target.baseUrl,
+                            modelId = target.modelId,
+                            systemInstruction = systemInstruction,
+                            userPrompt = userPrompt,
+                            schemaSpec = schemaSpec,
+                            timeoutMs = AI_REQUEST_TIMEOUT_MS.toInt()
+                        )
+                    }.copy(usedFallback = target.isFallback)
+
+                    val providerLabel = if (target.isFallback) "${target.provider.shortLabel} (Yedek)" else target.provider.shortLabel
+                    usageTracker?.recordSuccess(
+                        providerName = providerLabel,
+                        modelName = result.actualModelUsed.ifBlank { result.requestedModel },
+                        promptTokens = result.promptTokens,
+                        outputTokens = result.outputTokens,
+                        totalTokens = result.totalTokens
+                    )
+                    return result
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w(TAG, "AI attempt $attempt/$maxAttemptsForTarget (${target.provider.shortLabel}:${target.modelId}, fallback=${target.isFallback}) timed out", e)
+                    lastError = e
+                } catch (e: CancellationException) {
                     throw e
+                } catch (e: Exception) {
+                    val quotaErr = isQuotaLikeError(e)
+                    if (quotaErr) {
+                        usageTracker?.recordQuotaError(e.localizedMessage ?: "Kota veya hız sınırı aşıldı")
+                    }
+                    if (isNonTransientConfigError(e)) {
+                        Log.w(TAG, "Non-transient error on ${target.provider.shortLabel}:${target.modelId}, hasMoreTargets=${!isLastTarget}", e)
+                        lastError = e
+                        if (!isLastTarget) break else throw e
+                    }
+                    // Fail over quickly on quota limit when a fallback target is ready
+                    if (quotaErr && !isLastTarget && hasFallback) {
+                        Log.w(TAG, "Quota error on primary ${target.provider.shortLabel}:${target.modelId}, failing over immediately", e)
+                        lastError = e
+                        break
+                    }
+                    val transient = isTransientAiFailure(e)
+                    val network = isLikelyNetworkFailure(e)
+                    if (!transient && !network) {
+                        lastError = e
+                        if (!isLastTarget) break else throw e
+                    }
+                    Log.w(TAG, "AI attempt $attempt/$maxAttemptsForTarget (${target.provider.shortLabel}:${target.modelId}, fallback=${target.isFallback}) failed", e)
+                    lastError = e
                 }
-                val transient = isTransientAiFailure(e)
-                val network = isLikelyNetworkFailure(e)
-                if (!transient && !network) {
-                    throw e
-                }
-                Log.w(TAG, "AI attempt $attempt/$MAX_AI_ATTEMPTS (${provider.shortLabel}:$modelId) failed", e)
-                lastError = e
             }
         }
         throw lastError ?: IllegalStateException("Yapay zekâya $MAX_AI_ATTEMPTS denemede ulaşılamadı.")
     }
+
+    private fun providerAttributionLabel(completion: AiCompletionResult): String =
+        if (completion.usedFallback) "${completion.provider.shortLabel} (Yedek)"
+        else completion.provider.shortLabel
 
     suspend fun generateCharacterFromPrompt(
         universe: UniverseType,
@@ -259,7 +319,7 @@ class GameMasterAiService(
         val draft = parseCharacterDraft(completion.rawJsonText)
         return CharacterGenerationResult(
             draft = draft,
-            providerLabel = completion.provider.shortLabel,
+            providerLabel = providerAttributionLabel(completion),
             modelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
         )
     }
@@ -294,7 +354,7 @@ class GameMasterAiService(
             onStatusUpdate = onStatusUpdate
         )
         return parseGmTurnResponse(completion.rawJsonText).copy(
-            aiProviderLabel = completion.provider.shortLabel,
+            aiProviderLabel = providerAttributionLabel(completion),
             aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
         )
     }
@@ -358,7 +418,7 @@ class GameMasterAiService(
             onStatusUpdate = onStatusUpdate
         )
         return parseGmTurnResponse(completion.rawJsonText).copy(
-            aiProviderLabel = completion.provider.shortLabel,
+            aiProviderLabel = providerAttributionLabel(completion),
             aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
         )
     }
@@ -496,6 +556,11 @@ class GameMasterAiService(
                     title = "Model veya Uç Nokta Bulunamadı",
                     message = "${e.message}. Seçili model ID'sini veya sunucu adresini kontrol et."
                 )
+                e is AiHttpException && e.statusCode == 400 && isDeprecatedOrUnsupportedModelMessage(e.responseBody + " " + e.message) -> AiFailureDiagnostic(
+                    category = AiFailureCategory.CONFIG,
+                    title = "Model Kullanılamıyor / Güncellenmeli",
+                    message = "${e.message}. 'AI Sağlayıcı, Model & Kota' ekranından daha güncel bir metin modeli seç."
+                )
                 isQuotaLikeError(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.QUOTA,
                     title = "Kota / Hız Sınırı Aşıldı",
@@ -522,6 +587,17 @@ class GameMasterAiService(
                     message = e.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
                 )
             }
+        }
+
+        private fun isDeprecatedOrUnsupportedModelMessage(rawText: String): Boolean {
+            val low = rawText.lowercase()
+            return "deprecated" in low ||
+                "no longer available" in low ||
+                "no longer supported" in low ||
+                "not supported for generatecontent" in low ||
+                "model is retired" in low ||
+                "shut down" in low ||
+                "model not found" in low
         }
     }
 
