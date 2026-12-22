@@ -145,16 +145,8 @@ class CampaignsAndSetupViewModel(
         settingsManager?.setSelectedModel(provider, modelId)
     }
 
-    fun setFallbackEnabled(enabled: Boolean) {
-        settingsManager?.setFallbackEnabled(enabled)
-    }
-
-    fun setFallbackProvider(provider: AiProviderType) {
-        settingsManager?.setFallbackProvider(provider)
-    }
-
-    fun setFallbackModel(modelId: String) {
-        settingsManager?.setFallbackModel(modelId)
+    fun setFallbackModel(provider: AiProviderType, modelId: String) {
+        settingsManager?.setFallbackModel(provider, modelId)
     }
 
     fun clearModelFetchState() {

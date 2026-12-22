@@ -139,15 +139,7 @@ class GameMasterAiService(
         compatibleBaseUrl = compatibleBaseUrl
     )
 
-    private data class ResolvedAiTarget(
-        val provider: AiProviderType,
-        val apiKey: String,
-        val modelId: String,
-        val baseUrl: String,
-        val isFallback: Boolean
-    )
-
-    private fun resolveTargets(): List<ResolvedAiTarget> {
+    private fun resolvePrimaryContext(): Triple<AiProviderType, String, String> {
         val config = settingsManager.aiProviderConfig.value
         val provider = config.activeProvider
         val apiKey = settingsManager.getApiKey(provider).trim()
@@ -169,125 +161,204 @@ class GameMasterAiService(
                 "${provider.displayName} için henüz bir model seçilmedi. 'AI Sağlayıcı, Model & Kota' ekranından 'Test Et / Modelleri Getir' ile model seç."
             )
         }
-
-        val targets = mutableListOf(
-            ResolvedAiTarget(
-                provider = provider,
-                apiKey = apiKey,
-                modelId = modelId,
-                baseUrl = baseUrl,
-                isFallback = false
-            )
-        )
-
-        if (config.isFallbackReady()) {
-            val fbProvider = config.effectiveFallbackProvider()
-            val fbKey = settingsManager.getApiKey(fbProvider).trim()
-            val fbModel = config.fallbackModelId.trim()
-            val fbBaseUrl = config.compatibleBaseUrl.trim()
-            targets.add(
-                ResolvedAiTarget(
-                    provider = fbProvider,
-                    apiKey = fbKey,
-                    modelId = fbModel,
-                    baseUrl = fbBaseUrl,
-                    isFallback = true
-                )
-            )
-        }
-        return targets
+        return Triple(provider, apiKey, baseUrl)
     }
 
-    private suspend fun executeWithRetries(
+    internal suspend fun executeWithRetries(
         systemInstruction: String,
         userPrompt: String,
         schemaSpec: AiSchemaSpec,
-        onStatusUpdate: ((String) -> Unit)? = null
+        onStatusUpdate: ((String) -> Unit)? = null,
+        requiresVision: Boolean = false
     ): AiCompletionResult {
-        val targets = resolveTargets()
-        val hasFallback = targets.size > 1
+        val (provider, apiKey, baseUrl) = resolvePrimaryContext()
+        val initialConfig = settingsManager.aiProviderConfig.value
+        val primaryModel = initialConfig.selectedModelFor(provider).trim()
+        val explicitFallback = initialConfig.fallbackModelFor(provider)
+            .takeIf { it.isNotBlank() && !it.equals(primaryModel, ignoreCase = true) }
+
+        val attempted = LinkedHashSet<String>()
+        val candidateQueue = ArrayDeque<String>()
+        val autoSource = initialConfig.fetchedModelsFor(provider)
+
+        candidateQueue.addLast(primaryModel)
+        if (!explicitFallback.isNullOrBlank()) {
+            candidateQueue.addLast(explicitFallback)
+        }
+
+        val initialAutoModels = if (autoSource.isNotEmpty()) {
+            autoSource
+                .filter { !requiresVision || it.supportsVision != false }
+                .map { it.id }
+        } else {
+            AiProviderGateway.defaultFallbackModelsFor(provider)
+        }
+        initialAutoModels.forEach { id ->
+            val clean = id.trim()
+            if (clean.isNotBlank() && candidateQueue.none { it.equals(clean, ignoreCase = true) }) {
+                candidateQueue.addLast(clean)
+            }
+        }
+
+        var lazyDiscoveryDone = autoSource.isNotEmpty()
         var lastError: Exception? = null
 
-        for ((targetIndex, target) in targets.withIndex()) {
-            val isLastTarget = targetIndex == targets.lastIndex
-            val maxAttemptsForTarget = if (!isLastTarget) 2 else MAX_AI_ATTEMPTS
+        while (attempted.size < MAX_AI_ATTEMPTS && candidateQueue.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val candidateModel = candidateQueue.removeFirst().trim()
+            if (candidateModel.isBlank()) continue
+            val candidateKey = candidateModel.lowercase()
+            if (!attempted.add(candidateKey)) continue
 
-            if (target.isFallback) {
-                onStatusUpdate?.invoke("Yedek modele geçiliyor: ${target.provider.shortLabel} (${target.modelId})…")
+            val isFallbackAttempt = !candidateModel.equals(primaryModel, ignoreCase = true)
+            if (isFallbackAttempt) {
+                onStatusUpdate?.invoke("Yedek modele geçiliyor: ${provider.shortLabel} ($candidateModel)…")
             }
 
-            for (attempt in 1..maxAttemptsForTarget) {
-                currentCoroutineContext().ensureActive()
-                if (attempt > 1) {
-                    val backoffMs = if (attempt == 2) 1_100L else 2_200L
-                    val roleLabel = if (target.isFallback) "${target.provider.shortLabel} (Yedek)" else target.provider.shortLabel
-                    onStatusUpdate?.invoke("$roleLabel (${target.modelId}) yanıt vermedi, tekrar deneniyor… ($attempt/$maxAttemptsForTarget)")
-                    delay(backoffMs)
-                    currentCoroutineContext().ensureActive()
-                }
-
-                try {
-                    val result = withTimeout(AI_REQUEST_TIMEOUT_MS) {
-                        gateway.generateStructuredJson(
-                            provider = target.provider,
-                            apiKey = target.apiKey,
-                            compatibleBaseUrl = target.baseUrl,
-                            modelId = target.modelId,
-                            systemInstruction = systemInstruction,
-                            userPrompt = userPrompt,
-                            schemaSpec = schemaSpec,
-                            timeoutMs = AI_REQUEST_TIMEOUT_MS.toInt()
-                        )
-                    }.copy(usedFallback = target.isFallback)
-
-                    val providerLabel = if (target.isFallback) "${target.provider.shortLabel} (Yedek)" else target.provider.shortLabel
-                    usageTracker?.recordSuccess(
-                        providerName = providerLabel,
-                        modelName = result.actualModelUsed.ifBlank { result.requestedModel },
-                        promptTokens = result.promptTokens,
-                        outputTokens = result.outputTokens,
-                        totalTokens = result.totalTokens
+            try {
+                val result = withTimeout(AI_REQUEST_TIMEOUT_MS) {
+                    gateway.generateStructuredJson(
+                        provider = provider,
+                        apiKey = apiKey,
+                        compatibleBaseUrl = baseUrl,
+                        modelId = candidateModel,
+                        systemInstruction = systemInstruction,
+                        userPrompt = userPrompt,
+                        schemaSpec = schemaSpec,
+                        timeoutMs = AI_REQUEST_TIMEOUT_MS.toInt(),
+                        requiresVision = requiresVision
                     )
-                    return result
-                } catch (e: TimeoutCancellationException) {
-                    currentCoroutineContext().ensureActive()
-                    Log.w(TAG, "AI attempt $attempt/$maxAttemptsForTarget (${target.provider.shortLabel}:${target.modelId}, fallback=${target.isFallback}) timed out", e)
-                    lastError = e
-                } catch (e: CancellationException) {
+                }.copy(
+                    usedFallback = isFallbackAttempt,
+                    originalModel = if (isFallbackAttempt) primaryModel else null
+                )
+
+                val trackerProviderLabel = if (isFallbackAttempt) {
+                    "${provider.shortLabel} (yedek)"
+                } else {
+                    provider.shortLabel
+                }
+                usageTracker?.recordSuccess(
+                    providerName = trackerProviderLabel,
+                    modelName = result.reportedModel.ifBlank { result.requestedModel },
+                    promptTokens = result.promptTokens,
+                    outputTokens = result.outputTokens,
+                    totalTokens = result.totalTokens
+                )
+                return result
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "AI attempt ${attempted.size}/$MAX_AI_ATTEMPTS (${provider.shortLabel}:$candidateModel, fallback=$isFallbackAttempt) timed out", e)
+                lastError = e
+                if (!lazyDiscoveryDone && attempted.size < MAX_AI_ATTEMPTS && candidateQueue.isEmpty()) {
+                    lazyDiscoveryDone = true
+                    enqueueLazilyDiscoveredModels(
+                        provider = provider,
+                        apiKey = apiKey,
+                        baseUrl = baseUrl,
+                        explicitFallback = explicitFallback,
+                        requiresVision = requiresVision,
+                        attempted = attempted,
+                        candidateQueue = candidateQueue,
+                        onStatusUpdate = onStatusUpdate
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val errorKind = classifyFallbackError(e, requiresVision)
+                if (errorKind == AiFallbackErrorKind.RATE_LIMIT || isQuotaLikeError(e)) {
+                    usageTracker?.recordQuotaError(e.localizedMessage ?: "Kota veya hız sınırı aşıldı")
+                }
+                if (!errorKind.shouldTriggerFallback) {
+                    Log.w(TAG, "Non-fallback error ($errorKind) on ${provider.shortLabel}:$candidateModel", e)
                     throw e
-                } catch (e: Exception) {
-                    val quotaErr = isQuotaLikeError(e)
-                    if (quotaErr) {
-                        usageTracker?.recordQuotaError(e.localizedMessage ?: "Kota veya hız sınırı aşıldı")
-                    }
-                    if (isNonTransientConfigError(e)) {
-                        Log.w(TAG, "Non-transient error on ${target.provider.shortLabel}:${target.modelId}, hasMoreTargets=${!isLastTarget}", e)
-                        lastError = e
-                        if (!isLastTarget) break else throw e
-                    }
-                    // Fail over quickly on quota limit when a fallback target is ready
-                    if (quotaErr && !isLastTarget && hasFallback) {
-                        Log.w(TAG, "Quota error on primary ${target.provider.shortLabel}:${target.modelId}, failing over immediately", e)
-                        lastError = e
-                        break
-                    }
-                    val transient = isTransientAiFailure(e)
-                    val network = isLikelyNetworkFailure(e)
-                    if (!transient && !network) {
-                        lastError = e
-                        if (!isLastTarget) break else throw e
-                    }
-                    Log.w(TAG, "AI attempt $attempt/$maxAttemptsForTarget (${target.provider.shortLabel}:${target.modelId}, fallback=${target.isFallback}) failed", e)
-                    lastError = e
+                }
+                Log.w(TAG, "Fallback-eligible error ($errorKind) on ${provider.shortLabel}:$candidateModel (${attempted.size}/$MAX_AI_ATTEMPTS)", e)
+                lastError = e
+
+                if (!lazyDiscoveryDone && attempted.size < MAX_AI_ATTEMPTS &&
+                    (errorKind == AiFallbackErrorKind.MODEL_NOT_FOUND || candidateQueue.isEmpty())
+                ) {
+                    lazyDiscoveryDone = true
+                    enqueueLazilyDiscoveredModels(
+                        provider = provider,
+                        apiKey = apiKey,
+                        baseUrl = baseUrl,
+                        explicitFallback = explicitFallback,
+                        requiresVision = requiresVision,
+                        attempted = attempted,
+                        candidateQueue = candidateQueue,
+                        onStatusUpdate = onStatusUpdate
+                    )
                 }
             }
         }
         throw lastError ?: IllegalStateException("Yapay zekâya $MAX_AI_ATTEMPTS denemede ulaşılamadı.")
     }
 
+    private suspend fun enqueueLazilyDiscoveredModels(
+        provider: AiProviderType,
+        apiKey: String,
+        baseUrl: String,
+        explicitFallback: String?,
+        requiresVision: Boolean,
+        attempted: Set<String>,
+        candidateQueue: ArrayDeque<String>,
+        onStatusUpdate: ((String) -> Unit)?
+    ) {
+        onStatusUpdate?.invoke("${provider.shortLabel} için güncel modeller kontrol ediliyor…")
+        val fetchResult = try {
+            withTimeout(12_000L) {
+                gateway.fetchModels(provider, apiKey, baseUrl)
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Lazy model discovery timed out for ${provider.shortLabel}", e)
+            return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Lazy model discovery failed for ${provider.shortLabel}", e)
+            return
+        }
+        if (fetchResult.models.isEmpty()) return
+
+        settingsManager.cacheFetchedModels(
+            provider = provider,
+            models = fetchResult.models,
+            statusMessage = "${fetchResult.models.size} uygun model otomatik keşfedildi"
+        )
+
+        val liveCompatible = fetchResult.models
+            .filter { !requiresVision || it.supportsVision != false }
+            .map { it.id.trim() }
+            .filter { it.isNotBlank() && it.lowercase() !in attempted }
+
+        val pendingExplicit = explicitFallback
+            ?.takeIf { it.lowercase() !in attempted }
+        val rebuilt = LinkedHashSet<String>()
+        if (!pendingExplicit.isNullOrBlank()) {
+            rebuilt.add(pendingExplicit)
+        }
+        liveCompatible.forEach { rebuilt.add(it) }
+
+        candidateQueue.clear()
+        rebuilt.forEach { candidateQueue.addLast(it) }
+    }
+
     private fun providerAttributionLabel(completion: AiCompletionResult): String =
-        if (completion.usedFallback) "${completion.provider.shortLabel} (Yedek)"
-        else completion.provider.shortLabel
+        completion.provider.shortLabel
+
+    private fun modelDisplayLabel(completion: AiCompletionResult, includeOriginal: Boolean = false): String {
+        val reported = completion.reportedModel.ifBlank { completion.requestedModel }
+        if (!completion.usedFallback) return reported
+        return if (includeOriginal && !completion.originalModel.isNullOrBlank()) {
+            "$reported (yedek · ana: ${completion.originalModel})"
+        } else {
+            "$reported (yedek)"
+        }
+    }
 
     suspend fun generateCharacterFromPrompt(
         universe: UniverseType,
@@ -320,7 +391,7 @@ class GameMasterAiService(
         return CharacterGenerationResult(
             draft = draft,
             providerLabel = providerAttributionLabel(completion),
-            modelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+            modelUsed = modelDisplayLabel(completion, includeOriginal = true)
         )
     }
 
@@ -355,7 +426,7 @@ class GameMasterAiService(
         )
         return parseGmTurnResponse(completion.rawJsonText).copy(
             aiProviderLabel = providerAttributionLabel(completion),
-            aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+            aiModelUsed = modelDisplayLabel(completion)
         )
     }
 
@@ -419,7 +490,7 @@ class GameMasterAiService(
         )
         return parseGmTurnResponse(completion.rawJsonText).copy(
             aiProviderLabel = providerAttributionLabel(completion),
-            aiModelUsed = completion.actualModelUsed.ifBlank { completion.requestedModel }
+            aiModelUsed = modelDisplayLabel(completion)
         )
     }
 
@@ -469,11 +540,46 @@ class GameMasterAiService(
     companion object {
         const val MAX_RETRY_ATTEMPTS = MAX_AI_ATTEMPTS
 
-        private fun isTransientAiFailure(e: Throwable): Boolean {
-            if (e is AiHttpException) return e.statusCode in TRANSIENT_HTTP_STATUS_CODES
-            if (e is TimeoutCancellationException) return true
-            val msg = e.message.orEmpty().lowercase()
-            return TRANSIENT_SERVER_ERROR_PHRASES.any { it in msg }
+        fun classifyFallbackError(e: Throwable, requiresVision: Boolean = false): AiFallbackErrorKind {
+            return when {
+                e is MissingAiConfigurationException -> AiFallbackErrorKind.NOT_CONFIGURED
+                e is AiParseException -> AiFallbackErrorKind.PARSE_ERROR
+                e is AiHttpException -> {
+                    val combined = "${e.responseBody} ${e.message}"
+                    when {
+                        e.statusCode == 401 || e.statusCode == 403 -> AiFallbackErrorKind.INVALID_KEY
+                        e.statusCode == 402 -> AiFallbackErrorKind.BAD_REQUEST
+                        e.statusCode == 404 -> AiFallbackErrorKind.MODEL_NOT_FOUND
+                        e.statusCode == 400 && isDeprecatedOrUnsupportedModelMessage(combined) ->
+                            AiFallbackErrorKind.MODEL_NOT_FOUND
+                        e.statusCode == 400 && requiresVision && isVisionUnsupportedMessage(combined) ->
+                            AiFallbackErrorKind.VISION_UNSUPPORTED
+                        e.statusCode == 400 -> AiFallbackErrorKind.BAD_REQUEST
+                        e.statusCode == 429 -> AiFallbackErrorKind.RATE_LIMIT
+                        e.statusCode == 408 || e.statusCode == 504 -> AiFallbackErrorKind.TIMEOUT
+                        e.statusCode in 500..599 -> AiFallbackErrorKind.SERVER_ERROR
+                        else -> AiFallbackErrorKind.BAD_REQUEST
+                    }
+                }
+                e is TimeoutCancellationException || e is SocketTimeoutException -> AiFallbackErrorKind.TIMEOUT
+                e is UnknownHostException || e is ConnectException || e is IOException -> AiFallbackErrorKind.NETWORK
+                else -> {
+                    val msg = e.message.orEmpty().lowercase()
+                    when {
+                        "timed out" in msg || "timeout" in msg || "deadline exceeded" in msg ->
+                            AiFallbackErrorKind.TIMEOUT
+                        "429" in msg || "quota" in msg || "rate limit" in msg ||
+                            "resource_exhausted" in msg || "resource exhausted" in msg ||
+                            "too many requests" in msg ->
+                            AiFallbackErrorKind.RATE_LIMIT
+                        "overloaded" in msg || "high demand" in msg || "unavailable" in msg ->
+                            AiFallbackErrorKind.SERVER_ERROR
+                        NETWORK_ERROR_PHRASES.any { it in msg } ->
+                            AiFallbackErrorKind.NETWORK
+                        else -> AiFallbackErrorKind.UNKNOWN
+                    }
+                }
+            }
         }
 
         fun isNonTransientConfigError(e: Throwable): Boolean {
@@ -505,7 +611,7 @@ class GameMasterAiService(
             var cur: Throwable? = e
             var depth = 0
             while (cur != null && depth < 5) {
-                if (cur is TimeoutCancellationException) return true
+                if (cur is TimeoutCancellationException || cur is SocketTimeoutException) return true
                 if (cur is AiHttpException && cur.statusCode in setOf(408, 500, 502, 503, 504)) return true
                 val msg = cur.message.orEmpty().lowercase()
                 if ("503" in msg || "504" in msg || "502" in msg || "overloaded" in msg ||
@@ -541,6 +647,11 @@ class GameMasterAiService(
                     title = "AI Anahtarı / Model Gerekli",
                     message = e.message ?: "Önce 'AI Sağlayıcı, Model & Kota' ekranından kendi API anahtarını girip model seç."
                 )
+                e is AiParseException -> AiFailureDiagnostic(
+                    category = AiFailureCategory.UNKNOWN,
+                    title = "Yanıt Ayrıştırılamadı",
+                    message = e.message?.takeIf { it.isNotBlank() } ?: "Yapay zekâ yanıtı beklenen JSON biçiminde değil."
+                )
                 e is AiHttpException && (e.statusCode == 401 || e.statusCode == 403) -> AiFailureDiagnostic(
                     category = AiFailureCategory.CONFIG,
                     title = "Geçersiz API Anahtarı veya Yetki Hatası",
@@ -574,7 +685,7 @@ class GameMasterAiService(
                 isLikelyNetworkFailure(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.NETWORK,
                     title = "Ağ Bağlantısı Kurulamadı",
-                    message = "İnternet veya sunucu bağlantısı kurulamadı ($MAX_AI_ATTEMPTS deneme başarısız). Bağlantıyı kontrol edip tekrar deneyin."
+                    message = "İnternet veya sunucu bağlantısı kurulamadı. Bağlantıyı kontrol edip tekrar deneyin."
                 )
                 isNonTransientConfigError(e) -> AiFailureDiagnostic(
                     category = AiFailureCategory.CONFIG,
@@ -591,13 +702,23 @@ class GameMasterAiService(
 
         private fun isDeprecatedOrUnsupportedModelMessage(rawText: String): Boolean {
             val low = rawText.lowercase()
-            return "deprecated" in low ||
+            return "not found" in low ||
+                "deprecated" in low ||
                 "no longer available" in low ||
                 "no longer supported" in low ||
+                "retired" in low ||
+                "is not supported for generatecontent" in low ||
                 "not supported for generatecontent" in low ||
-                "model is retired" in low ||
-                "shut down" in low ||
-                "model not found" in low
+                "shut down" in low
+        }
+
+        private fun isVisionUnsupportedMessage(rawText: String): Boolean {
+            val low = rawText.lowercase()
+            val mentionsMedia = "image" in low || "vision" in low || "multimodal" in low || "media" in low
+            val mentionsUnsupported = "not support" in low || "unsupported" in low ||
+                "does not support" in low || "cannot process" in low ||
+                "not allowed" in low || "invalid" in low
+            return mentionsMedia && mentionsUnsupported
         }
     }
 

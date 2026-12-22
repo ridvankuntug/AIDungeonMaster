@@ -217,8 +217,6 @@ private fun KadimZarApp(
                 onSaveApiKey = hubViewModel::saveApiKey,
                 onClearApiKey = hubViewModel::clearApiKey,
                 onSelectModel = hubViewModel::selectAiModel,
-                onSetFallbackEnabled = hubViewModel::setFallbackEnabled,
-                onSetFallbackProvider = hubViewModel::setFallbackProvider,
                 onSetFallbackModel = hubViewModel::setFallbackModel,
                 onTestAndFetchModels = hubViewModel::testConnectionAndFetchModels,
                 onRefresh = hubViewModel::refreshAiUsage,

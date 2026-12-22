@@ -95,12 +95,12 @@ object StructuredOutputMiddleware {
         val stripped = stripReasoningAndFences(rawText)
         val obj = runCatching { JSONObject(stripped) }.getOrNull()
             ?: extractBalancedJsonObject(stripped)
-            ?: throw IllegalStateException("Yapay zekâ geçerli bir JSON nesnesi döndürmedi.")
+            ?: throw AiParseException("Yapay zekâ geçerli bir JSON nesnesi döndürmedi.")
 
         for (key in requiredNonBlankKeys) {
             val value = obj.optString(key, "").trim()
             if (value.isBlank()) {
-                throw IllegalStateException("Yapay zekâ yanıtında zorunlu '$key' alanı boş geldi.")
+                throw AiParseException("Yapay zekâ yanıtında zorunlu '$key' alanı boş geldi.")
             }
         }
         return obj

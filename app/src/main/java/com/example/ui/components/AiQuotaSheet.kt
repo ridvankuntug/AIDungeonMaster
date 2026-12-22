@@ -28,7 +28,6 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -39,6 +38,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +46,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -98,9 +97,7 @@ fun AiQuotaSheet(
     onSaveApiKey: (AiProviderType, String) -> Unit = { _, _ -> },
     onClearApiKey: (AiProviderType) -> Unit = {},
     onSelectModel: (AiProviderType, String) -> Unit = { _, _ -> },
-    onSetFallbackEnabled: (Boolean) -> Unit = {},
-    onSetFallbackProvider: (AiProviderType) -> Unit = {},
-    onSetFallbackModel: (String) -> Unit = {},
+    onSetFallbackModel: (AiProviderType, String) -> Unit = { _, _ -> },
     onTestAndFetchModels: (AiProviderType, String, String) -> Unit = { _, _, _ -> },
     onRefresh: () -> Unit,
     onResetStats: () -> Unit,
@@ -123,12 +120,15 @@ fun AiQuotaSheet(
     val fetchedModels = providerConfig.fetchedModelsFor(activeProvider)
     val selectedModel = providerConfig.selectedModelFor(activeProvider)
 
-    val fallbackProvider = providerConfig.effectiveFallbackProvider()
-    val fallbackFetchedModels = providerConfig.fetchedModelsFor(fallbackProvider)
-    val fallbackModel = providerConfig.fallbackModelId
-    var fallbackMenuExpanded by remember { mutableStateOf(false) }
-    var showFallbackManualInput by remember(fallbackProvider) { mutableStateOf(false) }
-    var fallbackManualDraft by remember(fallbackProvider, fallbackModel) { mutableStateOf(fallbackModel) }
+    val fallbackModel = providerConfig.fallbackModelFor(activeProvider)
+        .takeIf { it.isNotBlank() && !providerConfig.isSameAsPrimary(activeProvider, it) }
+        .orEmpty()
+    val fallbackCandidateOptions = remember(fetchedModels, selectedModel) {
+        fetchedModels.filterNot { it.id.equals(selectedModel, ignoreCase = true) }
+    }
+    var fallbackMenuExpanded by remember(activeProvider) { mutableStateOf(false) }
+    var showFallbackManualInput by remember(activeProvider) { mutableStateOf(false) }
+    var fallbackManualDraft by remember(activeProvider, fallbackModel) { mutableStateOf(fallbackModel) }
 
     LaunchedEffect(activeProvider, fetchedModels.size) {
         if (fetchedModels.isEmpty() && activeProvider == AiProviderType.OPENAI_COMPATIBLE) {
@@ -628,261 +628,231 @@ fun AiQuotaSheet(
                             }
                         }
                     }
-                }
-            }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Fallback (Backup) Provider & Model card
-            val fallbackReady = providerConfig.isFallbackReady()
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = SlateElevated,
-                border = BorderStroke(
-                    1.dp,
-                    when {
-                        !providerConfig.fallbackEnabled -> MaterialTheme.colorScheme.outlineVariant
-                        fallbackReady -> ExperienceEmerald.copy(alpha = 0.5f)
-                        else -> CriticalGold.copy(alpha = 0.55f)
-                    }
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("fallback_config_card")
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapHoriz,
-                            contentDescription = null,
-                            tint = when {
-                                !providerConfig.fallbackEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                                fallbackReady -> ExperienceEmerald
-                                else -> CriticalGold
-                            },
-                            modifier = Modifier.size(20.dp)
+                        Text(
+                            text = "YEDEK MODEL (OPSİYONEL)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        TextButton(
+                            onClick = { showFallbackManualInput = !showFallbackManualInput },
+                            modifier = Modifier.testTag("toggle_fallback_manual_model_button")
+                        ) {
                             Text(
-                                text = "YEDEK MODEL (FALLBACK)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = providerConfig.fallbackStatusSummary(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = when {
-                                    !providerConfig.fallbackEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    fallbackReady -> ExperienceEmerald
-                                    else -> CriticalGold
-                                }
+                                text = if (showFallbackManualInput && fallbackCandidateOptions.isNotEmpty()) "Listeden Seç" else "Elle Model ID",
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
-                        Switch(
-                            checked = providerConfig.fallbackEnabled,
-                            onCheckedChange = onSetFallbackEnabled,
-                            modifier = Modifier.testTag("fallback_enabled_switch")
-                        )
                     }
 
                     Text(
-                        text = "Ana model kota/yoğunluk, zaman aşımı veya kullanılamıyor hatası verirse otomatik olarak yedek modele geçer.",
+                        text = "Ana model bulunamaz, kota dolarsa veya zaman aşımına uğrarsa otomatik denenir. Boş bırakırsan uyumlu bir model otomatik seçilir.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    if (providerConfig.fallbackEnabled) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            AiProviderType.entries.forEach { provider ->
-                                val isSelected = provider == fallbackProvider
-                                val hasKey = providerConfig.hasApiKeyFor(provider)
-                                FilterChip(
-                                    selected = isSelected,
-                                    onClick = { onSetFallbackProvider(provider) },
-                                    leadingIcon = if (hasKey) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CheckCircle,
-                                                contentDescription = null,
-                                                tint = ExperienceEmerald,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    } else null,
-                                    label = { Text(provider.shortLabel, style = MaterialTheme.typography.labelMedium) },
-                                    modifier = Modifier.testTag("fallback_provider_chip_${provider.name.lowercase()}")
-                                )
-                            }
-                        }
-
-                        if (fallbackProvider.requiresApiKey && !providerConfig.hasApiKeyFor(fallbackProvider)) {
+                    if (fallbackCandidateOptions.isNotEmpty() && !showFallbackManualInput) {
+                        val autoFallbackPreview = providerConfig.nextAutoFallbackModel(activeProvider)
+                        val selectedFallbackOption = fallbackCandidateOptions.firstOrNull { it.id == fallbackModel }
+                        Box(modifier = Modifier.fillMaxWidth()) {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = CriticalGold.copy(alpha = 0.12f),
-                                border = BorderStroke(1.dp, CriticalGold.copy(alpha = 0.45f)),
-                                modifier = Modifier.fillMaxWidth()
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { fallbackMenuExpanded = true }
+                                    .testTag("fallback_model_selector_dropdown")
                             ) {
-                                Text(
-                                    text = "${fallbackProvider.displayName} için önce yukarıdan bu sağlayıcıyı seçip API anahtarını gir ve modellerini çek.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = CriticalGold,
-                                    modifier = Modifier.padding(10.dp)
-                                )
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "YEDEK MODEL (${fallbackProvider.shortLabel.uppercase()})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                TextButton(
-                                    onClick = { showFallbackManualInput = !showFallbackManualInput },
-                                    modifier = Modifier.testTag("toggle_fallback_manual_model_button")
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text(
-                                        text = if (showFallbackManualInput && fallbackFetchedModels.isNotEmpty()) "Listeden Seç" else "Elle Model ID",
-                                        style = MaterialTheme.typography.labelSmall
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = when {
+                                                selectedFallbackOption != null -> selectedFallbackOption.displayName
+                                                fallbackModel.isNotBlank() -> fallbackModel
+                                                !autoFallbackPreview.isNullOrBlank() -> "Otomatik ($autoFallbackPreview)"
+                                                else -> "Otomatik (canlı listeden)"
+                                            },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = if (fallbackModel.isNotBlank()) MaterialTheme.colorScheme.onSurface else ExperienceEmerald,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (fallbackModel.isNotBlank()) "$fallbackModel · Elle seçildi" else "En fazla 3 farklı model denenir",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "Yedek model listesini aç"
                                     )
                                 }
                             }
 
-                            if (fallbackFetchedModels.isNotEmpty() && !showFallbackManualInput) {
-                                Box(modifier = Modifier.fillMaxWidth()) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable { fallbackMenuExpanded = true }
-                                            .testTag("fallback_model_selector_dropdown")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 14.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                val opt = fallbackFetchedModels.firstOrNull { it.id == fallbackModel }
-                                                Text(
-                                                    text = opt?.displayName ?: fallbackModel.ifBlank { "Yedek model seçin…" },
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = if (fallbackModel.isNotBlank() && !providerConfig.isSameAsPrimary(fallbackProvider, fallbackModel)) {
-                                                        MaterialTheme.colorScheme.onSurface
-                                                    } else {
-                                                        CriticalGold
-                                                    },
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                            DropdownMenu(
+                                expanded = fallbackMenuExpanded,
+                                onDismissRequest = { fallbackMenuExpanded = false },
+                                modifier = Modifier.heightIn(max = 300.dp)
+                            ) {
+                                DropdownMenuItem(
+                                    leadingIcon = {
+                                        if (fallbackModel.isBlank()) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = ExperienceEmerald,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    },
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Otomatik",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (fallbackModel.isBlank()) ExperienceEmerald else MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = autoFallbackPreview?.let { "Önerilen: $it" } ?: "Listeden uyumlu model seçilir",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        onSetFallbackModel(activeProvider, "")
+                                        fallbackManualDraft = ""
+                                        fallbackMenuExpanded = false
+                                    }
+                                )
+                                fallbackCandidateOptions.forEach { option ->
+                                    val isCurrent = option.id == fallbackModel
+                                    DropdownMenuItem(
+                                        leadingIcon = {
+                                            if (isCurrent) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
                                                 )
-                                                if (fallbackModel.isNotBlank()) {
+                                            }
+                                        },
+                                        text = {
+                                            Column {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
                                                     Text(
-                                                        text = fallbackModel,
+                                                        text = option.displayName,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                    if (option.isRecommended) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = ExperienceEmerald.copy(alpha = 0.16f)
+                                                        ) {
+                                                            Text(
+                                                                text = "Önerilen",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = ExperienceEmerald,
+                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (option.id != option.displayName || option.subtitle.isNotBlank()) {
+                                                    Text(
+                                                        text = if (option.id != option.displayName) "${option.id} · ${option.subtitle}" else option.subtitle,
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.primary,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
                                             }
-                                            Icon(
-                                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                                contentDescription = "Yedek model listesini aç"
-                                            )
+                                        },
+                                        onClick = {
+                                            onSetFallbackModel(activeProvider, option.id)
+                                            fallbackManualDraft = option.id
+                                            fallbackMenuExpanded = false
                                         }
-                                    }
-
-                                    DropdownMenu(
-                                        expanded = fallbackMenuExpanded,
-                                        onDismissRequest = { fallbackMenuExpanded = false },
-                                        modifier = Modifier.heightIn(max = 300.dp)
-                                    ) {
-                                        fallbackFetchedModels.forEach { option ->
-                                            val isPrimarySame = providerConfig.isSameAsPrimary(fallbackProvider, option.id)
-                                            val isCurrent = option.id == fallbackModel
-                                            DropdownMenuItem(
-                                                leadingIcon = {
-                                                    if (isCurrent) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Check,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                },
-                                                text = {
-                                                    Column {
-                                                        Text(
-                                                            text = if (isPrimarySame) "${option.displayName} (Ana)" else option.displayName,
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            color = if (isPrimarySame) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-                                                        )
-                                                        if (option.id != option.displayName || option.subtitle.isNotBlank()) {
-                                                            Text(
-                                                                text = if (option.id != option.displayName) "${option.id} · ${option.subtitle}" else option.subtitle,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis
-                                                            )
-                                                        }
-                                                    }
-                                                },
-                                                onClick = {
-                                                    onSetFallbackModel(option.id)
-                                                    fallbackManualDraft = option.id
-                                                    fallbackMenuExpanded = false
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedTextField(
-                                        value = fallbackManualDraft,
-                                        onValueChange = { fallbackManualDraft = it },
-                                        label = { Text("Yedek Model ID") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("fallback_manual_model_input")
                                     )
-                                    Button(
-                                        onClick = { onSetFallbackModel(fallbackManualDraft) },
-                                        enabled = fallbackManualDraft.isNotBlank(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier
-                                            .height(52.dp)
-                                            .testTag("fallback_apply_manual_model_button")
-                                    ) {
-                                        Text("Uygula")
-                                    }
                                 }
                             }
                         }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = fallbackManualDraft,
+                                onValueChange = { fallbackManualDraft = it },
+                                label = { Text("Yedek Model ID") },
+                                placeholder = { Text("Boş bırak = Otomatik") },
+                                singleLine = true,
+                                trailingIcon = if (fallbackManualDraft.isNotBlank() || fallbackModel.isNotBlank()) {
+                                    {
+                                        IconButton(
+                                            onClick = {
+                                                fallbackManualDraft = ""
+                                                onSetFallbackModel(activeProvider, "")
+                                            },
+                                            modifier = Modifier.testTag("clear_fallback_model_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Clear,
+                                                contentDescription = "Otomatiğe sıfırla",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("fallback_manual_model_input")
+                            )
+                            Button(
+                                onClick = { onSetFallbackModel(activeProvider, fallbackManualDraft) },
+                                enabled = fallbackManualDraft.trim() != fallbackModel &&
+                                    !providerConfig.isSameAsPrimary(activeProvider, fallbackManualDraft),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(52.dp)
+                                    .testTag("fallback_apply_manual_model_button")
+                            ) {
+                                Text("Uygula")
+                            }
+                        }
+                        Text(
+                            text = "Durum: ${providerConfig.fallbackStatusSummary(activeProvider)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

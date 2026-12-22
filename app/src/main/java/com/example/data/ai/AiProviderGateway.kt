@@ -137,7 +137,19 @@ class AiProviderGateway(
             page++
         } while (pageToken != null && page < 5)
 
-        val unique = collected.distinctBy { it.id }
+        val deduped = collected.distinctBy { it.id }
+        val hasNewGenGemini = deduped.any {
+            extractVersion(it.id.lowercase().removePrefix("gemini-")) >= 3.0
+        }
+        val generationFiltered = if (hasNewGenGemini) {
+            deduped.filter { option ->
+                val ver = extractVersion(option.id.lowercase().removePrefix("gemini-"))
+                ver == 0.0 || ver >= 3.0
+            }
+        } else {
+            deduped
+        }
+        val unique = generationFiltered
             .sortedWith(
                 compareByDescending<AiModelOption> { geminiScore(it.id, it.subtitle) }
                     .thenBy { it.id }
@@ -264,13 +276,29 @@ class AiProviderGateway(
             if (id.isBlank()) continue
             val name = obj.optString("name", id).ifBlank { id }
             val description = obj.optString("description", "").trim()
-            if (!isSuitableCompatibleModel(id, name, description)) continue
+            val arch = obj.optJSONObject("architecture")
+            val inputModalities = arch?.optJSONArray("input_modalities")?.let { mArr ->
+                (0 until mArr.length()).map { mArr.optString(it).trim().lowercase() }
+            }.orEmpty()
+            val outputModalities = arch?.optJSONArray("output_modalities")?.let { mArr ->
+                (0 until mArr.length()).map { mArr.optString(it).trim().lowercase() }
+            }.orEmpty()
+            val modality = arch?.optString("modality", "").orEmpty().trim().lowercase()
+            if (!isSuitableCompatibleModel(id, name, description, outputModalities, modality)) continue
+            val supportsVision: Boolean? = when {
+                "image" in inputModalities -> true
+                "->" in modality && "image" in modality.substringBefore("->") -> true
+                inputModalities.isNotEmpty() -> false
+                "->" in modality -> false
+                else -> null
+            }
             val ownedBy = obj.optString("owned_by", "").trim()
             list.add(
                 AiModelOption(
                     id = id,
                     displayName = name,
-                    subtitle = if (ownedBy.isNotBlank() && ownedBy != name) ownedBy else id
+                    subtitle = if (ownedBy.isNotBlank() && ownedBy != name) ownedBy else id,
+                    supportsVision = supportsVision
                 )
             )
         }
@@ -301,7 +329,8 @@ class AiProviderGateway(
         systemInstruction: String,
         userPrompt: String,
         schemaSpec: AiSchemaSpec,
-        timeoutMs: Int
+        timeoutMs: Int,
+        requiresVision: Boolean = false
     ): AiCompletionResult {
         val cleanModel = modelId.trim()
         if (provider.requiresApiKey && apiKey.isBlank()) {
@@ -435,7 +464,7 @@ class AiProviderGateway(
         }
         ensureSuccess(resp, AiProviderType.GEMINI)
 
-        val root = JSONObject(resp.body)
+        val root = parseResponseJson(resp.body, AiProviderType.GEMINI)
         val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
         val parts = candidate?.optJSONObject("content")?.optJSONArray("parts")
         val text = buildString {
@@ -449,7 +478,7 @@ class AiProviderGateway(
         }
         if (text.isBlank()) {
             val finishReason = candidate?.optString("finishReason", "").orEmpty()
-            throw IllegalStateException(
+            throw AiParseException(
                 if (finishReason.isNotBlank()) "Gemini boş yanıt döndürdü ($finishReason)."
                 else "Gemini boş yanıt döndürdü."
             )
@@ -464,7 +493,7 @@ class AiProviderGateway(
             rawJsonText = text,
             provider = AiProviderType.GEMINI,
             requestedModel = modelId,
-            actualModelUsed = actualModel,
+            reportedModel = actualModel,
             promptTokens = promptTok,
             outputTokens = outTok,
             totalTokens = totalTok
@@ -516,11 +545,15 @@ class AiProviderGateway(
         var resp = transport.execute(url, "POST", headers, buildBody("json_schema", useMaxCompletionTokens = true), timeoutMs)
         if (resp.statusCode == 400) {
             val low = resp.body.lowercase()
-            val useMaxComp = "max_completion_tokens" !in low
-            val nextMode = if ("json_schema" in low || "response_format" in low || "schema" in low) "json_object" else "json_schema"
-            resp = transport.execute(url, "POST", headers, buildBody(nextMode, useMaxComp), timeoutMs)
-            if (resp.statusCode == 400 && nextMode == "json_object" && "response_format" in resp.body.lowercase()) {
-                resp = transport.execute(url, "POST", headers, buildBody("none", useMaxComp), timeoutMs)
+            val isTokenCompatErr = "max_completion_tokens" in low
+            val isFormatCompatErr = "json_schema" in low || "response_format" in low || "schema" in low
+            if (isTokenCompatErr || isFormatCompatErr) {
+                val useMaxComp = !isTokenCompatErr
+                val nextMode = if (isFormatCompatErr) "json_object" else "json_schema"
+                resp = transport.execute(url, "POST", headers, buildBody(nextMode, useMaxComp), timeoutMs)
+                if (resp.statusCode == 400 && nextMode == "json_object" && "response_format" in resp.body.lowercase()) {
+                    resp = transport.execute(url, "POST", headers, buildBody("none", useMaxComp), timeoutMs)
+                }
             }
         }
         ensureSuccess(resp, AiProviderType.OPENAI)
@@ -572,7 +605,7 @@ class AiProviderGateway(
         }
         ensureSuccess(resp, AiProviderType.ANTHROPIC)
 
-        val root = JSONObject(resp.body)
+        val root = parseResponseJson(resp.body, AiProviderType.ANTHROPIC)
         val contentArr = root.optJSONArray("content") ?: JSONArray()
         var toolInputJson: String? = null
         val textBuffer = StringBuilder()
@@ -591,7 +624,7 @@ class AiProviderGateway(
             }
         }
         val rawOutput = toolInputJson ?: textBuffer.toString()
-        if (rawOutput.isBlank()) throw IllegalStateException("Claude boş yanıt döndürdü.")
+        if (rawOutput.isBlank()) throw AiParseException("Claude boş yanıt döndürdü.")
 
         val usage = root.optJSONObject("usage")
         val inTok = usage?.takeIf { it.has("input_tokens") }?.optInt("input_tokens")
@@ -603,7 +636,7 @@ class AiProviderGateway(
             rawJsonText = rawOutput,
             provider = AiProviderType.ANTHROPIC,
             requestedModel = modelId,
-            actualModelUsed = actualModel,
+            reportedModel = actualModel,
             promptTokens = inTok,
             outputTokens = outTok,
             totalTokens = totalTok
@@ -641,7 +674,17 @@ class AiProviderGateway(
 
         var resp = transport.execute(url, "POST", headers, buildPayload("json_object"), timeoutMs)
         if (resp.statusCode == 400 || resp.statusCode == 422) {
-            resp = transport.execute(url, "POST", headers, buildPayload("none"), timeoutMs)
+            val low = resp.body.lowercase()
+            val isModelOrVisionError = "not found" in low ||
+                "deprecated" in low ||
+                "no longer available" in low ||
+                "no longer supported" in low ||
+                "retired" in low ||
+                (("image" in low || "vision" in low || "multimodal" in low) &&
+                    ("not support" in low || "unsupported" in low || "does not support" in low))
+            if (!isModelOrVisionError) {
+                resp = transport.execute(url, "POST", headers, buildPayload("none"), timeoutMs)
+            }
         }
         ensureSuccess(resp, AiProviderType.OPENAI_COMPATIBLE)
 
@@ -653,12 +696,12 @@ class AiProviderGateway(
         provider: AiProviderType,
         requestedModel: String
     ): AiCompletionResult {
-        val root = JSONObject(body)
+        val root = parseResponseJson(body, provider)
         val choice = root.optJSONArray("choices")?.optJSONObject(0)
         val message = choice?.optJSONObject("message")
         val content = message?.optString("content", "").orEmpty()
         if (content.isBlank()) {
-            throw IllegalStateException("${provider.displayName} boş yanıt döndürdü.")
+            throw AiParseException("${provider.displayName} boş yanıt döndürdü.")
         }
         val usage = root.optJSONObject("usage")
         val promptTok = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
@@ -669,12 +712,19 @@ class AiProviderGateway(
             rawJsonText = content,
             provider = provider,
             requestedModel = requestedModel,
-            actualModelUsed = actualModel,
+            reportedModel = actualModel,
             promptTokens = promptTok,
             outputTokens = outTok,
             totalTokens = totalTok
         )
     }
+
+    private fun parseResponseJson(body: String, provider: AiProviderType): JSONObject =
+        try {
+            JSONObject(body)
+        } catch (e: Exception) {
+            throw AiParseException("${provider.displayName} yanıtı geçerli JSON olarak ayrıştırılamadı.", e)
+        }
 
     private fun ensureSuccess(resp: HttpExchangeResponse, provider: AiProviderType) {
         if (resp.statusCode in 200..299) return
@@ -697,6 +747,16 @@ class AiProviderGateway(
 
     companion object {
         private const val ANTHROPIC_VERSION = "2023-06-01"
+
+        private val DEFAULT_FALLBACK_MODELS: Map<AiProviderType, List<String>> = mapOf(
+            AiProviderType.GEMINI to listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"),
+            AiProviderType.OPENAI to listOf("gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1"),
+            AiProviderType.ANTHROPIC to listOf("claude-sonnet-4-5", "claude-sonnet-4-20250514", "claude-3-7-sonnet-latest"),
+            AiProviderType.OPENAI_COMPATIBLE to emptyList()
+        )
+
+        fun defaultFallbackModelsFor(provider: AiProviderType): List<String> =
+            DEFAULT_FALLBACK_MODELS[provider].orEmpty()
 
         private val GEMINI_EXCLUDED_FRAGMENTS = listOf(
             "embedding", "embed", "aqa", "imagen", "image", "banana", "veo",
@@ -761,8 +821,13 @@ class AiProviderGateway(
         fun isSuitableCompatibleModel(
             modelId: String,
             displayName: String = "",
-            description: String = ""
+            description: String = "",
+            outputModalities: List<String> = emptyList(),
+            modality: String = ""
         ): Boolean {
+            if (outputModalities.any { it.trim().lowercase() == "image" }) return false
+            val lowModality = modality.trim().lowercase()
+            if ("->image" in lowModality) return false
             val lowId = modelId.lowercase()
             if (COMPATIBLE_EXCLUDED_FRAGMENTS.any { it in lowId }) return false
             val meta = "${displayName.lowercase()} ${description.lowercase()}"

@@ -140,9 +140,8 @@ class ByokMiddlewareTest {
 
         assertTrue(result.endpointSupportsListing)
         val ids = result.models.map { it.id }
-        assertEquals(listOf("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"), ids)
+        assertEquals(listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"), ids)
         assertEquals("gemini-3.8-flash", result.recommendedModelId)
-        assertTrue(result.models.last().subtitle.contains("Eski"))
     }
 
     @Test
@@ -177,7 +176,7 @@ class ByokMiddlewareTest {
     }
 
     @Test
-    fun `gateway filters image and Nano Banana models from OpenAI-compatible responses`() = runTest {
+    fun `gateway filters image and Nano Banana models and extracts vision metadata from OpenAI-compatible responses`() = runTest {
         val transport = FakeTransport {
             HttpExchangeResponse(
                 200,
@@ -186,7 +185,11 @@ class ByokMiddlewareTest {
                   "data": [
                     {"id":"google/gemini-2.5-flash-image","name":"Nano Banana"},
                     {"id":"black-forest-labs/flux-1.1-pro","name":"FLUX 1.1 Pro"},
-                    {"id":"meta-llama/llama-3.3-70b-instruct","name":"Llama 3.3 70B"}
+                    {"id":"custom/art-maker","name":"Art Maker","architecture":{"output_modalities":["image"]}},
+                    {"id":"custom/painter-v2","name":"Painter V2","architecture":{"modality":"text+image->image"}},
+                    {"id":"meta-llama/llama-3.3-70b-instruct","name":"Llama 3.3 70B","architecture":{"input_modalities":["text"],"output_modalities":["text"],"modality":"text->text"}},
+                    {"id":"google/gemini-3.8-flash","name":"Gemini 3.8 Flash","architecture":{"input_modalities":["text","image"],"output_modalities":["text"],"modality":"text+image->text"}},
+                    {"id":"qwen/qwen3-coder","name":"Qwen 3 Coder"}
                   ]
                 }
                 """.trimIndent()
@@ -198,7 +201,14 @@ class ByokMiddlewareTest {
             "sk-or-test",
             "https://openrouter.ai/api/v1"
         )
-        assertEquals(listOf("meta-llama/llama-3.3-70b-instruct"), result.models.map { it.id })
+        val byId = result.models.associateBy { it.id }
+        assertEquals(
+            setOf("google/gemini-3.8-flash", "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3-coder"),
+            byId.keys
+        )
+        assertEquals(true, byId["google/gemini-3.8-flash"]?.supportsVision)
+        assertEquals(false, byId["meta-llama/llama-3.3-70b-instruct"]?.supportsVision)
+        assertNull(byId["qwen/qwen3-coder"]?.supportsVision)
     }
 
     @Test
@@ -264,7 +274,7 @@ class ByokMiddlewareTest {
         )
 
         assertEquals(3, callCount)
-        assertEquals("gpt-4o-mini-2024-07-18", result.actualModelUsed)
+        assertEquals("gpt-4o-mini-2024-07-18", result.reportedModel)
         assertEquals("Kahraman kapıyı açtı.", JSONObject(result.rawJsonText).optString("summary"))
     }
 
@@ -297,7 +307,7 @@ class ByokMiddlewareTest {
             timeoutMs = 15_000
         )
 
-        assertEquals("claude-sonnet-4-20250514", result.actualModelUsed)
+        assertEquals("claude-sonnet-4-20250514", result.reportedModel)
         assertEquals(48, result.totalTokens)
         assertEquals("İlk Gece", JSONObject(result.rawJsonText).optString("title"))
     }
@@ -334,42 +344,52 @@ class ByokMiddlewareTest {
     }
 
     @Test
-    fun `game master service fails over to configured fallback provider on quota or deprecated errors`() = runTest {
+    fun `fallback follows primary then explicit fallback then auto model capped at 3 distinct attempts`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val secrets = InMemoryByokSecretsStore()
         val manager = AppSettingsManager(context, secrets)
 
         manager.setActiveAiProvider(AiProviderType.GEMINI)
         manager.setApiKey(AiProviderType.GEMINI, "AIzaPrimary")
-        manager.setSelectedModel(AiProviderType.GEMINI, "gemini-2.5-flash")
+        manager.saveFetchedModels(
+            provider = AiProviderType.GEMINI,
+            models = listOf(
+                com.example.data.ai.AiModelOption("gemini-3.8-flash", "Gemini 3.8 Flash", isRecommended = true),
+                com.example.data.ai.AiModelOption("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
+                com.example.data.ai.AiModelOption("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                com.example.data.ai.AiModelOption("gemini-4-extra", "Gemini 4 Extra")
+            ),
+            autoSelectModelId = "gemini-3.8-flash",
+            statusMessage = "ok"
+        )
+        manager.setSelectedModel(AiProviderType.GEMINI, "gemini-3.8-flash")
+        manager.setFallbackModel(AiProviderType.GEMINI, "gemini-4-hydrogen")
 
-        manager.setApiKey(AiProviderType.OPENAI, "sk-backup")
-        manager.setSelectedModel(AiProviderType.OPENAI, "gpt-4.1-mini")
-        manager.setFallbackEnabled(true)
-        manager.setFallbackProvider(AiProviderType.OPENAI)
+        // Setting fallback equal to primary must be ignored/cleared
+        manager.setFallbackModel(AiProviderType.GEMINI, "gemini-3.8-flash")
+        assertEquals("", manager.aiProviderConfig.value.fallbackModelFor(AiProviderType.GEMINI))
+        manager.setFallbackModel(AiProviderType.GEMINI, "gemini-4-hydrogen")
 
-        assertTrue(manager.aiProviderConfig.value.isFallbackReady())
-        assertEquals("gpt-4.1-mini", manager.aiProviderConfig.value.fallbackModelId)
-
-        val calledUrls = mutableListOf<String>()
+        val attemptedUrls = mutableListOf<String>()
         val transport = FakeTransport { req ->
-            calledUrls += req.url
-            if (req.url.contains("generativelanguage.googleapis.com")) {
-                HttpExchangeResponse(
-                    429,
-                    """{"error":{"message":"Quota exceeded for model"}}"""
-                )
-            } else {
-                HttpExchangeResponse(
-                    200,
-                    """
-                    {
-                      "model":"gpt-4.1-mini-2025-04-14",
-                      "choices":[{"message":{"content":"{\"name\":\"Kael\",\"race\":\"İnsan\",\"characterClass\":\"Savaşçı\",\"subclassPath\":\"\",\"level\":1,\"backstory\":\"Cesur bir gezgin.\",\"abilities\":[\"Kalkan Duvarı\"],\"gold\":25,\"str\":15,\"dex\":12,\"con\":14,\"intel\":10,\"wis\":11,\"cha\":10,\"startingItems\":[]}"}}],
-                      "usage":{"prompt_tokens":100,"completion_tokens":80,"total_tokens":180}
-                    }
-                    """.trimIndent()
-                )
+            attemptedUrls += req.url
+            when {
+                req.url.contains("gemini-3.8-flash:generateContent") ->
+                    HttpExchangeResponse(429, """{"error":{"message":"Quota exceeded"}}""")
+                req.url.contains("gemini-4-hydrogen:generateContent") ->
+                    HttpExchangeResponse(503, """{"error":{"message":"Service unavailable"}}""")
+                req.url.contains("gemini-3.5-flash-lite:generateContent") ->
+                    HttpExchangeResponse(
+                        200,
+                        """
+                        {
+                          "modelVersion":"gemini-3.5-flash-lite-001",
+                          "candidates":[{"content":{"parts":[{"text":"{\"name\":\"Kael\",\"race\":\"İnsan\",\"characterClass\":\"Savaşçı\",\"subclassPath\":\"\",\"level\":1,\"backstory\":\"Cesur bir gezgin.\",\"abilities\":[\"Kalkan Duvarı\"],\"gold\":25,\"str\":15,\"dex\":12,\"con\":14,\"intel\":10,\"wis\":11,\"cha\":10,\"startingItems\":[]}"}]}}],
+                          "usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":40,"totalTokenCount":90}
+                        }
+                        """.trimIndent()
+                    )
+                else -> HttpExchangeResponse(500, """{"error":{"message":"Unexpected model call"}}""")
             }
         }
         val service = com.example.data.ai.GameMasterAiService(
@@ -387,11 +407,254 @@ class ByokMiddlewareTest {
             onStatusUpdate = { statusMessages += it }
         )
 
-        assertEquals(2, calledUrls.size)
-        assertTrue(calledUrls[0].contains("generativelanguage.googleapis.com"))
-        assertTrue(calledUrls[1].contains("api.openai.com"))
-        assertEquals("OpenAI (Yedek)", result.providerLabel)
-        assertEquals("gpt-4.1-mini-2025-04-14", result.modelUsed)
+        assertEquals(3, attemptedUrls.size)
+        assertTrue(attemptedUrls[0].contains("gemini-3.8-flash:generateContent"))
+        assertTrue(attemptedUrls[1].contains("gemini-4-hydrogen:generateContent"))
+        assertTrue(attemptedUrls[2].contains("gemini-3.5-flash-lite:generateContent"))
+        assertEquals("Gemini", result.providerLabel)
+        assertTrue(result.modelUsed.contains("gemini-3.5-flash-lite-001 (yedek"))
+        assertTrue(result.modelUsed.contains("ana: gemini-3.8-flash"))
         assertTrue(statusMessages.any { it.contains("Yedek") })
+    }
+
+    @Test
+    fun `lazy discovery fetches live models on MODEL_NOT_FOUND without overwriting primary selection`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val secrets = InMemoryByokSecretsStore()
+        val manager = AppSettingsManager(context, secrets)
+
+        manager.setActiveAiProvider(AiProviderType.GEMINI)
+        manager.setApiKey(AiProviderType.GEMINI, "AIzaLazy")
+        manager.setSelectedModel(AiProviderType.GEMINI, "gemini-2.5-flash")
+
+        val calls = mutableListOf<String>()
+        val transport = FakeTransport { req ->
+            calls += "${req.method} ${req.url}"
+            when {
+                req.url.contains("gemini-2.5-flash:generateContent") ->
+                    HttpExchangeResponse(
+                        400,
+                        """{"error":{"message":"This model gemini-2.5-flash is deprecated and no longer available."}}"""
+                    )
+                req.method == "GET" && req.url.contains("/v1beta/models") ->
+                    HttpExchangeResponse(
+                        200,
+                        """
+                        {
+                          "models": [
+                            {"name":"models/gemini-3.8-flash","displayName":"Gemini 3.8 Flash","supportedGenerationMethods":["generateContent"]},
+                            {"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash","supportedGenerationMethods":["generateContent"]}
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                req.url.contains("gemini-3.8-flash:generateContent") ->
+                    HttpExchangeResponse(
+                        200,
+                        """
+                        {
+                          "modelVersion":"gemini-3.8-flash-live",
+                          "candidates":[{"content":{"parts":[{"text":"{\"title\":\"Yedek\",\"summary\":\"Canlı model yanıtladı.\"}"}]}}]
+                        }
+                        """.trimIndent()
+                    )
+                else -> HttpExchangeResponse(404, """{"error":{"message":"not found"}}""")
+            }
+        }
+        val service = com.example.data.ai.GameMasterAiService(
+            settingsManager = manager,
+            usageTracker = null,
+            gateway = AiProviderGateway(transport)
+        )
+
+        val completion = service.executeWithRetries(
+            systemInstruction = "Sistem",
+            userPrompt = "Özetle",
+            schemaSpec = AiSchemas.chapterSummarySchema
+        )
+
+        assertEquals("gemini-3.8-flash", completion.requestedModel)
+        assertEquals("gemini-3.8-flash-live", completion.reportedModel)
+        assertTrue(completion.usedFallback)
+        assertEquals("gemini-2.5-flash", completion.originalModel)
+        // Primary selection MUST NOT be overwritten by lazy discovery
+        assertEquals("gemini-2.5-flash", manager.aiProviderConfig.value.selectedModelFor(AiProviderType.GEMINI))
+        assertEquals(listOf("gemini-3.8-flash"), manager.aiProviderConfig.value.fetchedModelsFor(AiProviderType.GEMINI).map { it.id })
+        assertEquals(1, calls.count { it.startsWith("GET ") })
+    }
+
+    @Test
+    fun `vision requests skip models with supportsVision false and fallback on VISION_UNSUPPORTED`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val secrets = InMemoryByokSecretsStore()
+        val manager = AppSettingsManager(context, secrets)
+
+        manager.setActiveAiProvider(AiProviderType.OPENAI_COMPATIBLE)
+        manager.setCompatibleBaseUrl("https://openrouter.ai/api/v1")
+        manager.setApiKey(AiProviderType.OPENAI_COMPATIBLE, "sk-or-vis")
+        manager.saveFetchedModels(
+            provider = AiProviderType.OPENAI_COMPATIBLE,
+            models = listOf(
+                com.example.data.ai.AiModelOption("custom/primary-v", "Primary V", supportsVision = null),
+                com.example.data.ai.AiModelOption("custom/text-only", "Text Only", supportsVision = false),
+                com.example.data.ai.AiModelOption("custom/vision-ok", "Vision OK", supportsVision = true)
+            ),
+            autoSelectModelId = "custom/primary-v",
+            statusMessage = "ok"
+        )
+        manager.setSelectedModel(AiProviderType.OPENAI_COMPATIBLE, "custom/primary-v")
+
+        val requestedModels = mutableListOf<String>()
+        val transport = FakeTransport { req ->
+            val model = JSONObject(req.body ?: "{}").optString("model")
+            requestedModels += model
+            if (model == "custom/primary-v") {
+                HttpExchangeResponse(400, """{"error":{"message":"Image input is not supported by this model"}}""")
+            } else {
+                HttpExchangeResponse(
+                    200,
+                    """
+                    {
+                      "model":"custom/vision-ok",
+                      "choices":[{"message":{"content":"{\"title\":\"Görsel\",\"summary\":\"Başarılı.\"}"}}]
+                    }
+                    """.trimIndent()
+                )
+            }
+        }
+        val service = com.example.data.ai.GameMasterAiService(
+            settingsManager = manager,
+            usageTracker = null,
+            gateway = AiProviderGateway(transport)
+        )
+
+        val completion = service.executeWithRetries(
+            systemInstruction = "Sistem",
+            userPrompt = "Görseli incele",
+            schemaSpec = AiSchemas.chapterSummarySchema,
+            requiresVision = true
+        )
+
+        assertEquals(listOf("custom/primary-v", "custom/vision-ok"), requestedModels)
+        assertTrue(completion.usedFallback)
+        assertEquals("custom/primary-v", completion.originalModel)
+    }
+
+    @Test
+    fun `non-fallback errors fail immediately after one attempt without discovery or retry`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val secrets = InMemoryByokSecretsStore()
+        val manager = AppSettingsManager(context, secrets)
+
+        manager.setActiveAiProvider(AiProviderType.GEMINI)
+        manager.setApiKey(AiProviderType.GEMINI, "AIzaBad")
+        manager.setSelectedModel(AiProviderType.GEMINI, "gemini-3.8-flash")
+        manager.setFallbackModel(AiProviderType.GEMINI, "gemini-3.5-flash-lite")
+
+        val cases: List<Pair<String, (RecordedRequest) -> HttpExchangeResponse>> = listOf(
+            "401 INVALID_KEY" to { HttpExchangeResponse(401, """{"error":{"message":"API key not valid"}}""") },
+            "403 INVALID_KEY" to { HttpExchangeResponse(403, """{"error":{"message":"Forbidden"}}""") },
+            "400 BAD_REQUEST" to { HttpExchangeResponse(400, """{"error":{"message":"Invalid JSON payload field"}}""") },
+            "200 PARSE_ERROR" to { HttpExchangeResponse(200, """not-json-at-all""") }
+        )
+
+        cases.forEach { (label, responder) ->
+            val transport = FakeTransport(responder)
+            val service = com.example.data.ai.GameMasterAiService(
+                settingsManager = manager,
+                usageTracker = null,
+                gateway = AiProviderGateway(transport)
+            )
+            var threw = false
+            try {
+                service.executeWithRetries(
+                    systemInstruction = "Sistem",
+                    userPrompt = "Özetle",
+                    schemaSpec = AiSchemas.chapterSummarySchema
+                )
+            } catch (_: Exception) {
+                threw = true
+            }
+            assertTrue("Expected $label to throw", threw)
+            assertEquals("Expected $label to perform only 1 request without fallback", 1, transport.requests.size)
+        }
+
+        // Network error must also fail immediately without fallback
+        val netTransport = object : AiHttpTransport {
+            var count = 0
+            override suspend fun execute(
+                url: String,
+                method: String,
+                headers: Map<String, String>,
+                body: String?,
+                timeoutMs: Int
+            ): HttpExchangeResponse {
+                count++
+                throw java.net.UnknownHostException("offline")
+            }
+        }
+        val netService = com.example.data.ai.GameMasterAiService(
+            settingsManager = manager,
+            usageTracker = null,
+            gateway = AiProviderGateway(netTransport)
+        )
+        var netThrew = false
+        try {
+            netService.executeWithRetries(
+                systemInstruction = "Sistem",
+                userPrompt = "Özetle",
+                schemaSpec = AiSchemas.chapterSummarySchema
+            )
+        } catch (_: java.net.UnknownHostException) {
+            netThrew = true
+        }
+        assertTrue(netThrew)
+        assertEquals(1, netTransport.count)
+    }
+
+    @Test
+    fun `classifyFallbackError distinguishes retryable and non-retryable error kinds`() {
+        val classify = com.example.data.ai.GameMasterAiService.Companion::classifyFallbackError
+
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.MODEL_NOT_FOUND,
+            classify(com.example.data.ai.AiHttpException(404, "", "not found"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.MODEL_NOT_FOUND,
+            classify(com.example.data.ai.AiHttpException(400, "model is not supported for generateContent", "bad"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.RATE_LIMIT,
+            classify(com.example.data.ai.AiHttpException(429, "quota", "too many"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.SERVER_ERROR,
+            classify(com.example.data.ai.AiHttpException(503, "overloaded", "down"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.TIMEOUT,
+            classify(java.net.SocketTimeoutException("read timed out"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.VISION_UNSUPPORTED,
+            classify(com.example.data.ai.AiHttpException(400, "image input unsupported", "bad"), true)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.BAD_REQUEST,
+            classify(com.example.data.ai.AiHttpException(400, "image input unsupported", "bad"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.INVALID_KEY,
+            classify(com.example.data.ai.AiHttpException(401, "", "unauth"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.NETWORK,
+            classify(java.net.UnknownHostException("no host"), false)
+        )
+        assertEquals(
+            com.example.data.ai.AiFallbackErrorKind.PARSE_ERROR,
+            classify(com.example.data.ai.AiParseException("bad json"), false)
+        )
     }
 }

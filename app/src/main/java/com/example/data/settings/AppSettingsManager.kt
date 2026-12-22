@@ -64,6 +64,7 @@ class AppSettingsManager(
         ).orEmpty().ifBlank { AiProviderType.OPENAI_COMPATIBLE.defaultBaseUrl }
 
         val selectedMap = mutableMapOf<AiProviderType, String>()
+        val fallbackMap = mutableMapOf<AiProviderType, String>()
         val fetchedMap = mutableMapOf<AiProviderType, List<AiModelOption>>()
         val masksMap = mutableMapOf<AiProviderType, String>()
         val testedMap = mutableMapOf<AiProviderType, String>()
@@ -71,6 +72,9 @@ class AppSettingsManager(
         AiProviderType.entries.forEach { provider ->
             val selected = prefs.getString(selectedModelPrefKey(provider), "").orEmpty().trim()
             if (selected.isNotBlank()) selectedMap[provider] = selected
+
+            val fallback = prefs.getString(fallbackModelPrefKey(provider), "").orEmpty().trim()
+            if (fallback.isNotBlank()) fallbackMap[provider] = fallback
 
             val fetchedJson = prefs.getString(fetchedModelsPrefKey(provider), "").orEmpty()
             val fetched = decodeModelsJson(fetchedJson)
@@ -83,21 +87,14 @@ class AppSettingsManager(
             if (testedStatus.isNotBlank()) testedMap[provider] = testedStatus
         }
 
-        val fallbackEnabled = prefs.getBoolean(KEY_AI_FALLBACK_ENABLED, false)
-        val fallbackProviderRaw = prefs.getString(KEY_AI_FALLBACK_PROVIDER, "").orEmpty()
-        val fallbackProvider = fallbackProviderRaw.takeIf { it.isNotBlank() }?.let { AiProviderType.fromName(it) }
-        val fallbackModelId = prefs.getString(KEY_AI_FALLBACK_MODEL, "").orEmpty().trim()
-
         return AiProviderConfigState(
             activeProvider = activeProvider,
             compatibleBaseUrl = compatibleBaseUrl,
             selectedModelByProvider = selectedMap,
+            fallbackModelByProvider = fallbackMap,
             fetchedModelsByProvider = fetchedMap,
             configuredKeyMaskByProvider = masksMap,
-            lastTestedStatusByProvider = testedMap,
-            fallbackEnabled = fallbackEnabled,
-            fallbackProvider = fallbackProvider,
-            fallbackModelId = fallbackModelId
+            lastTestedStatusByProvider = testedMap
         )
     }
 
@@ -143,10 +140,39 @@ class AppSettingsManager(
 
     fun setSelectedModel(provider: AiProviderType, modelId: String) {
         val clean = modelId.trim()
-        prefs.edit().putString(selectedModelPrefKey(provider), clean).apply()
+        val editor = prefs.edit().putString(selectedModelPrefKey(provider), clean)
         val updated = _aiProviderConfig.value.selectedModelByProvider.toMutableMap()
         if (clean.isBlank()) updated.remove(provider) else updated[provider] = clean
-        _aiProviderConfig.value = _aiProviderConfig.value.copy(selectedModelByProvider = updated)
+
+        // Clear explicit fallback if user sets primary equal to it so fallback stays distinct
+        val updatedFallback = _aiProviderConfig.value.fallbackModelByProvider.toMutableMap()
+        val currentFallback = updatedFallback[provider].orEmpty()
+        if (clean.isNotBlank() && currentFallback.equals(clean, ignoreCase = true)) {
+            updatedFallback.remove(provider)
+            editor.remove(fallbackModelPrefKey(provider))
+        }
+        editor.apply()
+        _aiProviderConfig.value = _aiProviderConfig.value.copy(
+            selectedModelByProvider = updated,
+            fallbackModelByProvider = updatedFallback
+        )
+    }
+
+    fun setFallbackModel(provider: AiProviderType, modelId: String) {
+        val clean = modelId.trim()
+        val primary = _aiProviderConfig.value.selectedModelFor(provider)
+        val effective = if (clean.isBlank() || clean.equals(primary, ignoreCase = true)) "" else clean
+        val editor = prefs.edit()
+        val updatedFallback = _aiProviderConfig.value.fallbackModelByProvider.toMutableMap()
+        if (effective.isBlank()) {
+            editor.remove(fallbackModelPrefKey(provider))
+            updatedFallback.remove(provider)
+        } else {
+            editor.putString(fallbackModelPrefKey(provider), effective)
+            updatedFallback[provider] = effective
+        }
+        editor.apply()
+        _aiProviderConfig.value = _aiProviderConfig.value.copy(fallbackModelByProvider = updatedFallback)
     }
 
     fun saveFetchedModels(
@@ -190,61 +216,31 @@ class AppSettingsManager(
         )
     }
 
-    fun setFallbackEnabled(enabled: Boolean) {
-        val current = _aiProviderConfig.value
-        val resolvedProvider = current.fallbackProvider ?: current.activeProvider
-        val resolvedModel = if (enabled && current.fallbackModelId.isBlank()) {
-            pickSuggestedFallbackModel(current, resolvedProvider)
-        } else {
-            current.fallbackModelId
+    /**
+     * Caches models discovered lazily during a fallback attempt without overwriting the user's primary selection.
+     */
+    fun cacheFetchedModels(
+        provider: AiProviderType,
+        models: List<AiModelOption>,
+        statusMessage: String = ""
+    ) {
+        if (models.isEmpty()) return
+        val encoded = encodeModelsJson(models)
+        val editor = prefs.edit().putString(fetchedModelsPrefKey(provider), encoded)
+        if (statusMessage.isNotBlank()) {
+            editor.putString(testedStatusPrefKey(provider), statusMessage)
         }
-        prefs.edit()
-            .putBoolean(KEY_AI_FALLBACK_ENABLED, enabled)
-            .putString(KEY_AI_FALLBACK_PROVIDER, resolvedProvider.name)
-            .putString(KEY_AI_FALLBACK_MODEL, resolvedModel)
-            .apply()
-        _aiProviderConfig.value = current.copy(
-            fallbackEnabled = enabled,
-            fallbackProvider = resolvedProvider,
-            fallbackModelId = resolvedModel
+        editor.apply()
+
+        val updatedModels = _aiProviderConfig.value.fetchedModelsByProvider.toMutableMap()
+        updatedModels[provider] = models
+        val updatedStatus = _aiProviderConfig.value.lastTestedStatusByProvider.toMutableMap()
+        if (statusMessage.isNotBlank()) updatedStatus[provider] = statusMessage
+
+        _aiProviderConfig.value = _aiProviderConfig.value.copy(
+            fetchedModelsByProvider = updatedModels,
+            lastTestedStatusByProvider = updatedStatus
         )
-    }
-
-    fun setFallbackProvider(provider: AiProviderType) {
-        val current = _aiProviderConfig.value
-        val suggestedModel = pickSuggestedFallbackModel(current, provider)
-        prefs.edit()
-            .putString(KEY_AI_FALLBACK_PROVIDER, provider.name)
-            .putString(KEY_AI_FALLBACK_MODEL, suggestedModel)
-            .apply()
-        _aiProviderConfig.value = current.copy(
-            fallbackProvider = provider,
-            fallbackModelId = suggestedModel
-        )
-    }
-
-    fun setFallbackModel(modelId: String) {
-        val clean = modelId.trim()
-        prefs.edit().putString(KEY_AI_FALLBACK_MODEL, clean).apply()
-        _aiProviderConfig.value = _aiProviderConfig.value.copy(fallbackModelId = clean)
-    }
-
-    private fun pickSuggestedFallbackModel(config: AiProviderConfigState, provider: AiProviderType): String {
-        val primaryModel = config.selectedModelFor(config.activeProvider)
-        val existingFetched = config.fetchedModelsFor(provider)
-        val alternative = existingFetched.firstOrNull {
-            !(provider == config.activeProvider && it.id.equals(primaryModel, ignoreCase = true)) &&
-                "kullanımdan" !in it.subtitle.lowercase()
-        }?.id
-        if (!alternative.isNullOrBlank()) return alternative
-        val selectedForTarget = config.selectedModelFor(provider)
-        return if (selectedForTarget.isNotBlank() &&
-            !(provider == config.activeProvider && selectedForTarget.equals(primaryModel, ignoreCase = true))
-        ) {
-            selectedForTarget
-        } else {
-            ""
-        }
     }
 
     fun setTestModeEnabled(enabled: Boolean) {
@@ -301,19 +297,20 @@ class AppSettingsManager(
     }
 
     private fun selectedModelPrefKey(provider: AiProviderType) = "ai_selected_model_${provider.name.lowercase()}"
+    private fun fallbackModelPrefKey(provider: AiProviderType) = "ai_fallback_model_${provider.name.lowercase()}"
     private fun fetchedModelsPrefKey(provider: AiProviderType) = "ai_fetched_models_${provider.name.lowercase()}"
     private fun testedStatusPrefKey(provider: AiProviderType) = "ai_tested_status_${provider.name.lowercase()}"
 
     private fun encodeModelsJson(models: List<AiModelOption>): String {
         val arr = JSONArray()
         models.forEach { m ->
-            arr.put(
-                JSONObject()
-                    .put("id", m.id)
-                    .put("displayName", m.displayName)
-                    .put("subtitle", m.subtitle)
-                    .put("isRecommended", m.isRecommended)
-            )
+            val obj = JSONObject()
+                .put("id", m.id)
+                .put("displayName", m.displayName)
+                .put("subtitle", m.subtitle)
+                .put("isRecommended", m.isRecommended)
+            m.supportsVision?.let { obj.put("supportsVision", it) }
+            arr.put(obj)
         }
         return arr.toString()
     }
@@ -326,11 +323,15 @@ class AppSettingsManager(
                 val obj = arr.optJSONObject(i) ?: return@mapNotNull null
                 val id = obj.optString("id").trim()
                 if (id.isBlank()) return@mapNotNull null
+                val supportsVision = if (obj.has("supportsVision") && !obj.isNull("supportsVision")) {
+                    obj.optBoolean("supportsVision")
+                } else null
                 AiModelOption(
                     id = id,
                     displayName = obj.optString("displayName", id).ifBlank { id },
                     subtitle = obj.optString("subtitle", ""),
-                    isRecommended = obj.optBoolean("isRecommended", false)
+                    isRecommended = obj.optBoolean("isRecommended", false),
+                    supportsVision = supportsVision
                 )
             }
         }.getOrDefault(emptyList())
@@ -350,8 +351,5 @@ class AppSettingsManager(
         const val KEY_AMBIENT_VOLUME = "ambient_volume"
         const val KEY_AI_ACTIVE_PROVIDER = "ai_active_provider"
         const val KEY_AI_COMPATIBLE_BASE_URL = "ai_compatible_base_url"
-        const val KEY_AI_FALLBACK_ENABLED = "ai_fallback_enabled"
-        const val KEY_AI_FALLBACK_PROVIDER = "ai_fallback_provider"
-        const val KEY_AI_FALLBACK_MODEL = "ai_fallback_model"
     }
 }
