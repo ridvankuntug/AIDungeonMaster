@@ -1,0 +1,6 @@
+{
+  "name": "Kadim Zar",
+  "description": "Çoklu evren destekli, metin istemli AI ve manuel karakter oluşturuculu, D20 zarlı Türkçe masaüstü FRP uygulaması.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

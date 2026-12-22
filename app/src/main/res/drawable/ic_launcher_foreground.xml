@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer D20 hexagonal body -->
+    <path
+        android:fillColor="#D4A359"
+        android:pathData="M54,28 L76.5,41 L76.5,67 L54,80 L31.5,67 L31.5,41 Z" />
+    <!-- Shaded right and bottom facets for 3D depth -->
+    <path
+        android:fillColor="#B8833A"
+        android:pathData="M76.5,41 L76.5,67 L69,62 L54,37 Z" />
+    <path
+        android:fillColor="#9A6A2B"
+        android:pathData="M76.5,67 L54,80 L31.5,67 L39,62 L69,62 Z" />
+    <!-- Bright front central face -->
+    <path
+        android:fillColor="#F0C987"
+        android:pathData="M54,37 L69,62 L39,62 Z" />
+    <!-- Subtle inner highlight facet -->
+    <path
+        android:fillColor="#E3B56B"
+        android:pathData="M54,28 L31.5,41 L54,37 Z" />
+    <!-- Carved obsidian facet ridges -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28 L76.5,41 L76.5,67 L54,80 L31.5,67 L31.5,41 Z M54,37 L69,62 L39,62 Z M54,28 L54,37 M76.5,41 L54,37 M76.5,41 L69,62 M76.5,67 L69,62 M54,80 L69,62 M54,80 L39,62 M31.5,67 L39,62 M31.5,41 L39,62 M31.5,41 L54,37"
+        android:strokeColor="#0F1115"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+    <!-- Center diamond pip inside the front face -->
+    <path
+        android:fillColor="#0F1115"
+        android:pathData="M54,48 L58.5,54 L54,60 L49.5,54 Z" />
+</vector>
